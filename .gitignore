@@ -1,0 +1,7 @@
+out/
+build/
+.vs/
+.vscode/
+*.user
+.DS_Store
+Thumbs.db
