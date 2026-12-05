@@ -3,5 +3,7 @@ build/
 .vs/
 .vscode/
 *.user
+*.exe
+*.pdb
 .DS_Store
 Thumbs.db
