@@ -2,6 +2,7 @@ out/
 build/
 .vs/
 .vscode/
+CMakeUserPresets.json
 *.user
 *.exe
 *.pdb
