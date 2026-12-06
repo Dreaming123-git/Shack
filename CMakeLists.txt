@@ -17,9 +17,13 @@ enable_testing()
 file(GLOB SHACK_TEST_SOURCES CONFIGURE_DEPENDS
      "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp")
 if(SHACK_TEST_SOURCES)
-    add_executable(shack_tests ${SHACK_TEST_SOURCES} key.cpp prompt.cpp)
-    target_include_directories(shack_tests PRIVATE include)
-    target_link_libraries(shack_tests PRIVATE unofficial-sodium::sodium)
-    add_test(NAME key COMMAND shack_tests)
+    foreach(test_src ${SHACK_TEST_SOURCES})
+        get_filename_component(test_name ${test_src} NAME_WE)
+        add_executable(${test_name} ${test_src}
+                       key.cpp prompt.cpp container.cpp serve.cpp)
+        target_include_directories(${test_name} PRIVATE include)
+        target_link_libraries(${test_name} PRIVATE unofficial-sodium::sodium)
+        add_test(NAME ${test_name} COMMAND ${test_name})
+    endforeach()
 endif()
 

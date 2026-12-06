@@ -1,0 +1,307 @@
+#include "shack/serve.h"
+
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <sddl.h>
+
+#include <sodium.h>
+
+namespace shack::serve {
+namespace {
+
+namespace fs = std::filesystem;
+
+// Pipe name derived from the absolute vault path so each vault has its own
+// channel. Restricted to the current user via the security descriptor.
+std::wstring PipeName(const fs::path& vaultDir) {
+    const std::string abs = fs::absolute(vaultDir).string();
+    // FNV-1a hash keeps the name short and pipe-safe.
+    std::uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : abs) {
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    wchar_t buf[64];
+    swprintf(buf, 64, L"\\\\.\\pipe\\shack-%016llx",
+             static_cast<unsigned long long>(h));
+    return std::wstring(buf);
+}
+
+fs::path PidFile(const fs::path& vaultDir) {
+    return vaultDir / ".shack" / "serve.pid";
+}
+
+bool ReadExact(HANDLE h, void* buf, DWORD n) {
+    auto* p = static_cast<std::uint8_t*>(buf);
+    DWORD done = 0;
+    while (done < n) {
+        DWORD got = 0;
+        if (!ReadFile(h, p + done, n - done, &got, nullptr) || got == 0) {
+            return false;
+        }
+        done += got;
+    }
+    return true;
+}
+
+bool WriteExact(HANDLE h, const void* buf, DWORD n) {
+    const auto* p = static_cast<const std::uint8_t*>(buf);
+    DWORD done = 0;
+    while (done < n) {
+        DWORD put = 0;
+        if (!WriteFile(h, p + done, n - done, &put, nullptr) || put == 0) {
+            return false;
+        }
+        done += put;
+    }
+    return true;
+}
+
+bool WriteU64Handle(HANDLE h, std::uint64_t v) {
+    char b[8];
+    for (int i = 0; i < 8; ++i) {
+        b[i] = static_cast<char>(v & 0xff);
+        v >>= 8;
+    }
+    return WriteExact(h, b, 8);
+}
+
+bool SendResponse(HANDLE h, std::uint8_t status, const std::string& payload) {
+    if (!WriteExact(h, &status, 1)) return false;
+    if (!WriteU64Handle(h, payload.size())) return false;
+    return payload.empty() ||
+           WriteExact(h, payload.data(),
+                      static_cast<DWORD>(payload.size()));
+}
+
+bool SendRequest(HANDLE h, std::uint8_t op, const std::string& vaultPath) {
+    if (!WriteExact(h, &op, 1)) return false;
+    if (!WriteU64Handle(h, vaultPath.size())) return false;
+    return vaultPath.empty() ||
+           WriteExact(h, vaultPath.data(),
+                      static_cast<DWORD>(vaultPath.size()));
+}
+
+bool RecvResponse(HANDLE h, std::uint8_t& status, std::string& payload) {
+    std::uint64_t plen = 0;
+    if (!ReadExact(h, &status, 1) || !ReadExact(h, &plen, 8)) {
+        return false;
+    }
+    if (plen > 4096) return false;
+    payload.resize(static_cast<std::size_t>(plen));
+    if (plen != 0 &&
+        !ReadExact(h, payload.data(), static_cast<DWORD>(plen))) {
+        return false;
+    }
+    return true;
+}
+
+// Self-relative security descriptor granting only the current user access.
+bool MakeUserOnlySd(PSECURITY_DESCRIPTOR& relSd) {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return false;
+    }
+    DWORD len = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &len);
+    std::vector<std::uint8_t> buf(len);
+    const bool ok =
+        GetTokenInformation(token, TokenUser, buf.data(), len, &len);
+    CloseHandle(token);
+    if (!ok) return false;
+    const auto* tu = reinterpret_cast<const TOKEN_USER*>(buf.data());
+
+    SECURITY_DESCRIPTOR abs{};
+    if (!InitializeSecurityDescriptor(&abs, SECURITY_DESCRIPTOR_REVISION)) {
+        return false;
+    }
+    const DWORD aclSize = sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) -
+                          sizeof(DWORD) + GetLengthSid(tu->User.Sid);
+    PACL dacl = static_cast<PACL>(LocalAlloc(LPTR, aclSize));
+    if (!dacl) return false;
+    bool built = InitializeAcl(dacl, aclSize, ACL_REVISION) &&
+                 AddAccessAllowedAce(dacl, ACL_REVISION, GENERIC_ALL,
+                                     tu->User.Sid) &&
+                 SetSecurityDescriptorDacl(&abs, TRUE, dacl, FALSE);
+    if (built) {
+        DWORD need = 0;
+        MakeSelfRelativeSD(&abs, nullptr, &need);
+        relSd = static_cast<PSECURITY_DESCRIPTOR>(LocalAlloc(LPTR, need));
+        built = relSd && MakeSelfRelativeSD(&abs, relSd, &need);
+    }
+    LocalFree(dacl);
+    if (!built && relSd) {
+        LocalFree(relSd);
+        relSd = nullptr;
+    }
+    return built;
+}
+
+}  // namespace
+
+bool IsRunning(const fs::path& vaultDir) {
+    std::error_code ec;
+    const fs::path pid = PidFile(vaultDir);
+    if (!fs::exists(pid, ec)) {
+        return false;
+    }
+    // Probe the pipe: a live serve answers ping.
+    const std::wstring name = PipeName(vaultDir);
+    HANDLE h = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    const std::string abs = fs::absolute(vaultDir).string();
+    std::uint8_t status = 1;
+    std::string payload;
+    const bool ok = SendRequest(h, 2, abs) && RecvResponse(h, status, payload);
+    CloseHandle(h);
+    return ok && status == 0;
+}
+
+int Run(const fs::path& vaultDir, const std::uint8_t masterKey[kKeyBytes]) {
+    const std::wstring name = PipeName(vaultDir);
+    const std::string abs = fs::absolute(vaultDir).string();
+
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    SECURITY_ATTRIBUTES sa{};
+    if (MakeUserOnlySd(sd)) {
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = sd;
+        sa.bInheritHandle = FALSE;
+    }
+
+    // Record our PID so clients can find us / detect a stale lock.
+    {
+        std::ofstream pf(PidFile(vaultDir), std::ios::trunc);
+        pf << GetCurrentProcessId();
+    }
+
+    std::uint8_t key[kKeyBytes];
+    std::memcpy(key, masterKey, kKeyBytes);
+
+    bool stopping = false;
+    while (!stopping) {
+        HANDLE h = CreateNamedPipeW(
+            name.c_str(), PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0,
+            sa.lpSecurityDescriptor ? &sa : nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            std::fprintf(stderr, "shack serve: CreateNamedPipe failed (%lu)\n",
+                         GetLastError());
+            break;
+        }
+        const BOOL connected = ConnectNamedPipe(h, nullptr);
+        if (!connected && GetLastError() != ERROR_PIPE_CONNECTED) {
+            CloseHandle(h);
+            continue;
+        }
+
+        std::uint8_t op = 0;
+        std::uint64_t pathLen = 0;
+        bool ok = ReadExact(h, &op, 1) && ReadExact(h, &pathLen, 8);
+        std::string reqPath;
+        if (ok && pathLen <= 4096) {
+            reqPath.resize(static_cast<std::size_t>(pathLen));
+            ok = pathLen == 0 ||
+                 ReadExact(h, reqPath.data(), static_cast<DWORD>(pathLen));
+        } else {
+            ok = false;
+        }
+        if (!ok) {
+            SendResponse(h, 1, "malformed request");
+        } else if (reqPath != abs) {
+            SendResponse(h, 1, "vault path mismatch");
+        } else if (op == 1) {
+            SendResponse(h, 0, std::string(reinterpret_cast<const char*>(key),
+                                           kKeyBytes));
+        } else if (op == 2) {
+            SendResponse(h, 0, "");
+        } else if (op == 3) {
+            SendResponse(h, 0, "");
+            stopping = true;
+        } else {
+            SendResponse(h, 1, "unknown op");
+        }
+        FlushFileBuffers(h);
+        DisconnectNamedPipe(h);
+        CloseHandle(h);
+    }
+
+    sodium_memzero(key, sizeof key);
+    std::error_code ec;
+    fs::remove(PidFile(vaultDir), ec);
+    if (sd) LocalFree(sd);
+    return 0;
+}
+
+bool RequestMasterKey(const fs::path& vaultDir,
+                      std::uint8_t masterKeyOut[kKeyBytes],
+                      std::string& error) {
+    const std::wstring name = PipeName(vaultDir);
+    HANDLE h = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        error = "vault is not unlocked (no serve running); mount it first";
+        return false;
+    }
+    const std::string abs = fs::absolute(vaultDir).string();
+    std::uint8_t status = 1;
+    std::string payload;
+    const bool ok = SendRequest(h, 1, abs) && RecvResponse(h, status, payload);
+    CloseHandle(h);
+    if (!ok) {
+        error = "serve connection failed";
+        return false;
+    }
+    if (status != 0) {
+        error = payload.empty() ? "serve error" : payload;
+        return false;
+    }
+    if (payload.size() != kKeyBytes) {
+        error = "serve returned a bad key length";
+        return false;
+    }
+    std::memcpy(masterKeyOut, payload.data(), kKeyBytes);
+    sodium_memzero(payload.data(), payload.size());
+    return true;
+}
+
+bool RequestStop(const fs::path& vaultDir, std::string& error) {
+    const std::wstring name = PipeName(vaultDir);
+    HANDLE h = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        error = "vault is not unlocked (no serve running)";
+        return false;
+    }
+    const std::string abs = fs::absolute(vaultDir).string();
+    std::uint8_t status = 1;
+    std::string payload;
+    const bool ok = SendRequest(h, 3, abs) && RecvResponse(h, status, payload);
+    CloseHandle(h);
+    if (!ok) {
+        error = "serve connection failed";
+        return false;
+    }
+    if (status != 0) {
+        error = payload.empty() ? "serve error" : payload;
+        return false;
+    }
+    return true;
+}
+
+}  // namespace shack::serve

@@ -5,6 +5,7 @@
 //   vault root/
 //     .shack/            vault identity dir (the ".git" of shack)
 //       vault            master key wrapped by passphrase
+//       serve.pid        PID of the serving process while unlocked
 //     real dirs...       mirrored 1:1; structure, names, mtimes plaintext
 //     movie.mp4/         container folder, named exactly like the plaintext file
 //       meta             container header; its magic marks a container
@@ -52,17 +53,21 @@ inline constexpr std::uint64_t kBlockSize = 1024ull * 1024ull;
 //   [50..98) wrapped master key ciphertext + tag (32-byte key + 16-byte tag)
 inline constexpr std::size_t kVaultHeaderBytes = 98;
 
-// Container meta header (little-endian fields, fixed order):
+// Container meta header (little-endian fields, fixed order). The per-file
+// key is stored wrapped under the master key (same AEAD construction as
+// the vault header), so a locked vault leaks no content keys.
 //   [0..8)   kMetaMagic
 //   [8]      format version
 //   [9..10)  reserved, zero
 //   [10..18) plaintext file size in bytes
 //   [18..26) block count (ceil(size / kBlockSize), min 1 for empty files)
-//   [26..58) per-file nonce base (random; block nonce = base XOR index)
-//   [58..90) per-file key (random, generated at import; master key never
-//            touches content crypto directly, so key rotation only rewraps
-//            the master key)
-inline constexpr std::size_t kMetaHeaderBytes = 90;
+//   [26..50) per-file key wrapping nonce (24 bytes, random)
+//   [50..98) wrapped per-file key: ciphertext + tag (32 + 16 bytes)
+//
+// Content nonces are deterministic: block i uses the 24-byte little-endian
+// encoding of i. The per-file key is random and single-use, so no nonce
+// base is needed. data stores ciphertext + tag per block, no inline nonces.
+inline constexpr std::size_t kMetaHeaderBytes = 98;
 
 }  // namespace shack
 
