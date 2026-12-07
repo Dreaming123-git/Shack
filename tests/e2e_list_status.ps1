@@ -111,6 +111,23 @@ try {
     Check ($r.Text -match "not a vault") "list on non-vault explains why"
     $r = Invoke-Shack @("status", "foo") $null
     Check ($r.Code -eq 1) "status with argument exits 1"
+
+    # Regression: a vault path typed with trailing backslashes must mount,
+    # list and unmount just like the clean path (command-line quote escaping
+    # and pipe-name canonicalization). Remove the stray plaintext the negative
+    # cases left behind so the adopt gate does not prompt on this re-mount.
+    Remove-Item -LiteralPath (Join-Path $vault "stray.txt") -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $vault "left.shack-tmp") -Recurse -Force -ErrorAction SilentlyContinue
+    $vaultBs = $vault + '\'
+    $r = Invoke-Shack @("mount", $vaultBs, "--password-stdin") "e2e-pass"
+    Check ($r.Code -eq 0) "mount with trailing-backslash path succeeds"
+    $mounted = $true
+    $r = Invoke-Shack @("list", $vaultBs) $null
+    Check ($r.Code -eq 0) "list with trailing-backslash path succeeds"
+    Check ($r.Text -match "movie\.mp4") "trailing-backslash list shows files"
+    $r = Invoke-Shack @("unmount", $vaultBs) $null
+    Check ($r.Code -eq 0) "unmount with trailing-backslash path succeeds"
+    $mounted = $false
 }
 finally {
     if ($mounted) { Invoke-Shack @("unmount", $vault) $null | Out-Null }

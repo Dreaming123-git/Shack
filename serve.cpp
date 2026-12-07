@@ -27,10 +27,25 @@ namespace {
 
 namespace fs = std::filesystem;
 
+// Absolute vault path with trailing separators stripped (drive roots like
+// "D:\" kept). The pipe name is a hash of this string, so every client and
+// the serve must agree on it regardless of how the user typed the path
+// ("vault", "vault\", "vault\\\" all name the same vault).
+fs::path CanonicalVaultPath(const fs::path& vaultDir) {
+    std::error_code ec;
+    fs::path p = fs::absolute(vaultDir, ec);
+    std::wstring s = p.wstring();
+    while (s.size() > 1 && (s.back() == L'\\' || s.back() == L'/')) {
+        if (s.size() == 3 && s[1] == L':' && s[2] == L'\\') break;
+        s.pop_back();
+    }
+    return fs::path(s);
+}
+
 // Pipe name derived from the absolute vault path so each vault has its own
 // channel. Restricted to the current user via the security descriptor.
 std::wstring PipeName(const fs::path& vaultDir) {
-    const std::string abs = fs::absolute(vaultDir).string();
+    const std::string abs = CanonicalVaultPath(vaultDir).string();
     // FNV-1a hash keeps the name short and pipe-safe.
     std::uint64_t h = 1469598103934665603ull;
     for (unsigned char c : abs) {
@@ -168,7 +183,7 @@ bool IsRunning(const fs::path& vaultDir) {
     if (h == INVALID_HANDLE_VALUE) {
         return false;
     }
-    const std::string abs = fs::absolute(vaultDir).string();
+    const std::string abs = CanonicalVaultPath(vaultDir).string();
     std::uint8_t status = 1;
     std::string payload;
     const bool ok = SendRequest(h, 2, abs) && RecvResponse(h, status, payload);
@@ -178,6 +193,7 @@ bool IsRunning(const fs::path& vaultDir) {
 
 int Run(const fs::path& vaultDir, const std::uint8_t masterKey[kKeyBytes],
         wchar_t driveLetter, KeySource keyIn, std::string* startupError) {
+    const fs::path canonDir = CanonicalVaultPath(vaultDir);
     const auto fail = [&](const std::string& msg) {
         if (startupError) *startupError = msg;
         std::fprintf(stderr, "shack serve: %s\n", msg.c_str());
@@ -204,7 +220,7 @@ int Run(const fs::path& vaultDir, const std::uint8_t masterKey[kKeyBytes],
     drive::Handle* driveHandle = nullptr;
     if (driveLetter != 0) {
         std::string derr;
-        driveHandle = drive::Start(vaultDir, key, driveLetter, derr);
+        driveHandle = drive::Start(canonDir, key, driveLetter, derr);
         if (!driveHandle) {
             sodium_memzero(key, sizeof key);
             return fail(derr);
@@ -212,7 +228,7 @@ int Run(const fs::path& vaultDir, const std::uint8_t masterKey[kKeyBytes],
     }
 
     const std::wstring name = PipeName(vaultDir);
-    const std::string abs = fs::absolute(vaultDir).string();
+    const std::string abs = CanonicalVaultPath(vaultDir).string();
 
     PSECURITY_DESCRIPTOR sd = nullptr;
     SECURITY_ATTRIBUTES sa{};
@@ -224,7 +240,7 @@ int Run(const fs::path& vaultDir, const std::uint8_t masterKey[kKeyBytes],
 
     // Record our PID so clients can find us / detect a stale lock.
     {
-        std::ofstream pf(PidFile(vaultDir), std::ios::trunc);
+        std::ofstream pf(PidFile(canonDir), std::ios::trunc);
         pf << GetCurrentProcessId();
     }
 
@@ -310,7 +326,7 @@ int Run(const fs::path& vaultDir, const std::uint8_t masterKey[kKeyBytes],
     sodium_memzero(key, sizeof key);
     drive::Stop(driveHandle);
     std::error_code ec;
-    fs::remove(PidFile(vaultDir), ec);
+    fs::remove(PidFile(canonDir), ec);
     if (sd) LocalFree(sd);
     return 0;
 }
@@ -325,7 +341,7 @@ bool RequestMasterKey(const fs::path& vaultDir,
         error = "vault is not unlocked (no serve running); mount it first";
         return false;
     }
-    const std::string abs = fs::absolute(vaultDir).string();
+    const std::string abs = CanonicalVaultPath(vaultDir).string();
     std::uint8_t status = 1;
     std::string payload;
     const bool ok = SendRequest(h, 1, abs) && RecvResponse(h, status, payload);
@@ -355,7 +371,7 @@ bool RequestStop(const fs::path& vaultDir, std::string& error) {
         error = "vault is not unlocked (no serve running)";
         return false;
     }
-    const std::string abs = fs::absolute(vaultDir).string();
+    const std::string abs = CanonicalVaultPath(vaultDir).string();
     std::uint8_t status = 1;
     std::string payload;
     const bool ok = SendRequest(h, 3, abs) && RecvResponse(h, status, payload);
@@ -381,7 +397,7 @@ bool RequestDriveLetter(const fs::path& vaultDir, wchar_t& letterOut,
         error = "vault is not unlocked (no serve running)";
         return false;
     }
-    const std::string abs = fs::absolute(vaultDir).string();
+    const std::string abs = CanonicalVaultPath(vaultDir).string();
     std::uint8_t status = 1;
     std::string payload;
     const bool ok = SendRequest(h, 4, abs) && RecvResponse(h, status, payload);

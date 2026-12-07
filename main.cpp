@@ -212,6 +212,44 @@ bool AdoptGate(const fs::path& dir,
 // Spawn a detached serve process. The master key travels over an
 // anonymous pipe into the child's stdin, never through argv or disk.
 // Returns the child process handle (caller closes) or INVALID_HANDLE_VALUE.
+
+// Quote one argument for a Windows command line (CommandLineToArgvW rules):
+// backslashes are literal except immediately before a double quote, where
+// each must be doubled and the quote itself escaped. A path ending in '\'
+// would otherwise escape the closing quote and swallow the next argument.
+std::wstring QuoteArg(const std::wstring& arg) {
+    std::wstring out = L"\"";
+    std::size_t backslashes = 0;
+    for (wchar_t c : arg) {
+        if (c == L'\\') {
+            ++backslashes;
+        } else if (c == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(c);
+            backslashes = 0;
+        } else {
+            out.append(backslashes, L'\\');
+            backslashes = 0;
+            out.push_back(c);
+        }
+    }
+    out.append(backslashes * 2, L'\\');  // double trailing slashes before "
+    out.push_back(L'"');
+    return out;
+}
+
+// Drop trailing separators so a user-typed "vault\\" does not become a
+// quoted argument ending in a backslash. Keep a bare drive root ("D:\")
+// and UNC roots intact.
+std::wstring TrimTrailingSeps(std::wstring p) {
+    while (p.size() > 1 && (p.back() == L'\\' || p.back() == L'/')) {
+        // Preserve "X:\" (drive root) and "\\server\share\" style roots.
+        if (p.size() == 3 && p[1] == L':' && p[2] == L'\\') break;
+        p.pop_back();
+    }
+    return p;
+}
+
 HANDLE SpawnServe(const fs::path& dir, wchar_t letter,
                   const std::uint8_t masterKey[shack::kKeyBytes],
                   std::string& error) {
@@ -237,8 +275,9 @@ HANDLE SpawnServe(const fs::path& dir, wchar_t letter,
     }
     std::error_code ec;
     const fs::path absDir = fs::absolute(dir, ec);
-    std::wstring cmd = L"\"" + std::wstring(exePath) + L"\" serve \"" +
-                       absDir.wstring() + L"\" --key-stdin";
+    const std::wstring vaultArg = TrimTrailingSeps(absDir.wstring());
+    std::wstring cmd = QuoteArg(exePath) + L" serve " + QuoteArg(vaultArg) +
+                       L" --key-stdin";
     if (letter != 0) {
         cmd += L" --drive ";
         cmd += letter;
@@ -294,7 +333,7 @@ HANDLE SpawnServe(const fs::path& dir, wchar_t letter,
     const BOOL ok = CreateProcessW(
         nullptr, cmdBuf.data(), nullptr, nullptr, TRUE,
         DETACHED_PROCESS | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
-        nullptr, absDir.wstring().c_str(), &si.StartupInfo, &pi);
+        nullptr, vaultArg.c_str(), &si.StartupInfo, &pi);
     DeleteProcThreadAttributeList(attrList);
     CloseHandle(rd);
     CloseHandle(nul);
