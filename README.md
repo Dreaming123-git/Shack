@@ -17,7 +17,25 @@ everything is ciphertext again.
 
 ## Status
 
-Pre-alpha: CLI skeleton and format definition only. Nothing encrypts yet.
+Pre-alpha. Working today: `init`, `import`, and the full `mount`/`unmount`
+lifecycle with a read-only WinFsp drive. `list` and `status` are next.
+
+## Using
+
+Run inside the vault folder to omit paths, git-style:
+
+```text
+shack init              # create a vault in the current folder
+shack mount             # unlock; spawns a background host and a drive
+shack import ..\photos  # encrypt files/folders into the unlocked vault
+shack unmount           # lock; the drive disappears
+```
+
+`mount` asks for the passphrase once, offers to adopt (encrypt) any stray
+plaintext files, then returns immediately: the vault is served by a
+detached background process and exposed as a read-only drive letter
+(first free from Z: down, or `--drive X`). `--foreground` keeps the old
+blocking behavior for scripts and debugging.
 
 ## Building
 
@@ -27,6 +45,10 @@ Requirements:
 - CMake 3.28+
 - [vcpkg](https://github.com/microsoft/vcpkg), with the `VCPKG_ROOT`
   environment variable pointing at your vcpkg checkout
+- [WinFsp](https://winfsp.dev) installed with developer files:
+  `msiexec /i winfsp-2.1.25156.msi INSTALLLEVEL=1000`
+  (override the install location with `-DWINFSP_ROOT=...` or the
+  `WINFSP_ROOT` environment variable if it is not in the default place)
 
 Dependencies are declared in `vcpkg.json` (manifest mode) and installed
 automatically into the build tree on first configure. Nothing is baked
@@ -54,10 +76,12 @@ IDE notes (all read the same `CMakePresets.json`; pick any one):
 recreates everything. Project structure changes go through
 `CMakeLists.txt`, never through IDE project settings.
 
-Mounting drives additionally needs the WinFsp runtime installed system-wide;
+Mounting drives needs the WinFsp runtime on the machine where shack runs;
 shack will point you at it when it is missing.
 
 ## License
 
-MIT. Uses WinFsp (GPLv3 with a FLOSS exception, satisfied by this project's
-open-source license) and libsodium (ISC).
+MIT. Uses libsodium (ISC) and
+[WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos](https://github.com/winfsp/winfsp)
+(GPLv3 with a FLOSS exception, satisfied by this project's open-source
+license; WinFsp is delay-loaded from its system installation).

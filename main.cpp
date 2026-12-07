@@ -19,9 +19,18 @@
 #include <string>
 #include <vector>
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include <sodium.h>
 
 #include "shack/container.h"
+#include "shack/drive.h"
 #include "shack/format.h"
 #include "shack/key.h"
 #include "shack/prompt.h"
@@ -34,15 +43,21 @@ namespace fs = std::filesystem;
 void PrintUsage() {
     std::cout <<
         "shack - folder vault (like Cryptomator, but simpler)\n"
-        "format v" << static_cast<int>(shack::kFormatVersion) << "\n\n"
+        "format v" << static_cast<int>(shack::kFormatVersion) << "\n"
+        "uses WinFsp - Windows File System Proxy, Copyright (C) Bill "
+        "Zissimopoulos\n"
+        "https://github.com/winfsp/winfsp\n\n"
+        "Run inside the vault folder to omit <vault-dir> (defaults to '.',\n"
+        "like git). For import, the first argument is then a source path.\n\n"
         "usage:\n"
-        "  shack init <vault-dir> [--password-stdin]\n"
-        "                                      create an empty vault\n"
-        "  shack mount <vault-dir> [--password-stdin]\n"
-        "                                      unlock and hold the vault open\n"
-        "  shack unmount <vault-dir>           lock the vault\n"
-        "  shack import <vault-dir> <src>...   encrypt into an unlocked vault\n"
-        "  shack list <vault-dir>              browse without unlocking\n"
+        "  shack init [<vault-dir>] [--password-stdin]\n"
+        "                                      create an empty vault here\n"
+        "  shack mount [<vault-dir>] [--password-stdin] [--drive X]\n"
+        "              [--foreground]          unlock; serve a read-only\n"
+        "                                      drive in the background\n"
+        "  shack unmount [<vault-dir>]         lock the vault\n"
+        "  shack import [<vault-dir>] <src>... encrypt into an unlocked vault\n"
+        "  shack list [<vault-dir>]            browse without unlocking\n"
         "  shack status                        list mounted vaults\n"
         "  shack serve ...                     internal: background drive host\n";
 }
@@ -65,8 +80,7 @@ int CmdInit(int argc, char** argv) {
         }
     }
     if (dir.empty()) {
-        std::cerr << "usage: shack init <vault-dir> [--password-stdin]\n";
-        return 1;
+        dir = ".";
     }
 
     std::string pass;
@@ -102,7 +116,9 @@ int CmdInit(int argc, char** argv) {
         std::cerr << "shack init: " << error << "\n";
         return 1;
     }
-    std::cout << "vault created: " << dir << "\n";
+    std::error_code ec;
+    const fs::path shown = fs::absolute(dir, ec);
+    std::cout << "vault created: " << (ec ? dir : shown.string()) << "\n";
     return 0;
 }
 
@@ -126,13 +142,165 @@ bool UnlockWithPrompt(bool stdinMode, const fs::path& dir,
     return ok;
 }
 
+// Collect stray plaintext files in the vault (excluding .shack and any
+// container internals). A mounted vault must contain zero plaintext.
+std::vector<fs::path> ScanPlaintext(const fs::path& dir) {
+    std::vector<fs::path> out;
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(dir, ec);
+         it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (ec) break;
+        const fs::path p = it->path();
+        const std::string name = p.filename().string();
+        if (it->is_directory(ec)) {
+            if (name == ".shack" || shack::container::IsContainer(p) ||
+                (name.size() > 10 &&
+                 name.compare(name.size() - 10, 10, ".shack-tmp") == 0)) {
+                it.disable_recursion_pending();
+            }
+            continue;
+        }
+        if (it->is_regular_file(ec)) {
+            out.push_back(p);
+        }
+    }
+    return out;
+}
+
+// The adopt gate: y = encrypt every plaintext file in place (streaming,
+// atomic per file), N = abort the mount. Runs after the passphrase check.
+bool AdoptGate(const fs::path& dir,
+               const std::uint8_t masterKey[shack::kKeyBytes]) {
+    const std::vector<fs::path> files = ScanPlaintext(dir);
+    if (files.empty()) {
+        return true;
+    }
+    std::cout << "found " << files.size()
+              << " plaintext file(s) in the vault:\n";
+    const std::size_t shown = files.size() < 10 ? files.size() : 10;
+    for (std::size_t i = 0; i < shown; ++i) {
+        std::error_code ec;
+        std::cout << "  " << fs::relative(files[i], dir, ec).string() << "\n";
+    }
+    if (shown < files.size()) {
+        std::cout << "  ... and " << (files.size() - shown) << " more\n";
+    }
+    std::cout << "adopt (encrypt) them into the vault? [y/N]: ";
+    std::cout.flush();
+    std::string answer;
+    if (!std::getline(std::cin, answer)) {
+        std::cerr << "shack mount: cannot read answer; aborting\n";
+        return false;
+    }
+    if (answer != "y" && answer != "Y" && answer != "yes") {
+        std::cerr << "shack mount: aborted; nothing was changed\n";
+        return false;
+    }
+    for (const auto& f : files) {
+        std::string err;
+        if (!shack::container::AdoptFile(f, masterKey, err)) {
+            std::cerr << "shack mount: adopt failed: " << f.string()
+                      << ": " << err << "\naborting mount\n";
+            return false;
+        }
+        std::cout << "adopted: " << f.filename().string() << "\n";
+    }
+    return true;
+}
+
+// Spawn a detached serve process. The master key travels over an
+// anonymous pipe into the child's stdin, never through argv or disk.
+// Returns the child process handle (caller closes) or INVALID_HANDLE_VALUE.
+HANDLE SpawnServe(const fs::path& dir, wchar_t letter,
+                  const std::uint8_t masterKey[shack::kKeyBytes],
+                  std::string& error) {
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof sa;
+    sa.bInheritHandle = TRUE;
+    HANDLE rd = nullptr;
+    HANDLE wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) {
+        error = "cannot create key pipe";
+        return INVALID_HANDLE_VALUE;
+    }
+    SetHandleInformation(wr, HANDLE_FLAG_INHERIT, 0);
+
+    wchar_t exePath[MAX_PATH * 2];
+    const DWORD n = GetModuleFileNameW(nullptr, exePath,
+                                       static_cast<DWORD>(std::size(exePath)));
+    if (n == 0 || n >= std::size(exePath)) {
+        CloseHandle(rd);
+        CloseHandle(wr);
+        error = "cannot locate shack executable";
+        return INVALID_HANDLE_VALUE;
+    }
+    std::error_code ec;
+    const fs::path absDir = fs::absolute(dir, ec);
+    std::wstring cmd = L"\"" + std::wstring(exePath) + L"\" serve \"" +
+                       absDir.wstring() + L"\" --key-stdin";
+    if (letter != 0) {
+        cmd += L" --drive ";
+        cmd += letter;
+    }
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = rd;
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(
+        nullptr, cmdBuf.data(), nullptr, nullptr, TRUE,
+        DETACHED_PROCESS | CREATE_NO_WINDOW, nullptr,
+        absDir.wstring().c_str(), &si, &pi);
+    CloseHandle(rd);
+    if (!ok) {
+        CloseHandle(wr);
+        error = "cannot spawn serve process (error " +
+                std::to_string(GetLastError()) + ")";
+        return INVALID_HANDLE_VALUE;
+    }
+    DWORD put = 0;
+    const BOOL sent = WriteFile(wr, masterKey, shack::kKeyBytes, &put, nullptr);
+    CloseHandle(wr);
+    CloseHandle(pi.hThread);
+    if (!sent || put != shack::kKeyBytes) {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hProcess);
+        error = "cannot hand master key to serve";
+        return INVALID_HANDLE_VALUE;
+    }
+    return pi.hProcess;
+}
+
 int CmdMount(int argc, char** argv) {
     std::string dir;
     bool stdinMode = false;
+    bool foreground = false;
+    wchar_t letter = 0;
+    bool letterGiven = false;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--password-stdin") {
             stdinMode = true;
+        } else if (arg == "--foreground") {
+            foreground = true;
+        } else if (arg == "--drive") {
+            if (i + 1 >= argc) {
+                std::cerr << "shack mount: --drive needs a letter\n";
+                return 1;
+            }
+            const std::string v = argv[++i];
+            if (v.size() != 1 || !std::isalpha(static_cast<unsigned char>(v[0]))) {
+                std::cerr << "shack mount: bad drive letter: " << v << "\n";
+                return 1;
+            }
+            letter = static_cast<wchar_t>(
+                std::toupper(static_cast<unsigned char>(v[0])));
+            letterGiven = true;
         } else if (!arg.empty() && arg[0] == '-') {
             std::cerr << "shack mount: unknown option: " << arg << "\n";
             return 1;
@@ -144,11 +312,22 @@ int CmdMount(int argc, char** argv) {
         }
     }
     if (dir.empty()) {
-        std::cerr << "usage: shack mount <vault-dir> [--password-stdin]\n";
-        return 1;
+        dir = ".";
     }
     if (shack::serve::IsRunning(dir)) {
         std::cerr << "shack mount: vault is already unlocked\n";
+        return 1;
+    }
+    if (!letterGiven) {
+        letter = shack::drive::PickFreeLetter();
+    }
+    if (letter == 0) {
+        std::cerr << "shack mount: no free drive letter (D:..Z:)\n";
+        return 1;
+    }
+    if (!shack::drive::IsAvailable()) {
+        std::cerr << "shack mount: WinFsp is not installed; get it at "
+                     "https://winfsp.dev\n";
         return 1;
     }
 
@@ -159,36 +338,160 @@ int CmdMount(int argc, char** argv) {
         return 1;
     }
 
-    // Step 2: hold the key in a foreground serve. The detached background
-    // spawn and the WinFsp drive arrive in step 4; --foreground is implicit
-    // here so the lifecycle is testable now.
-    std::cout << "vault unlocked: " << dir
-              << " (serving; Ctrl+C or 'shack unmount' to lock)\n";
-    const int rc = shack::serve::Run(dir, masterKey);
+    // Adopt gate: a mounted vault contains zero plaintext.
+    if (!AdoptGate(dir, masterKey)) {
+        sodium_memzero(masterKey, sizeof masterKey);
+        return 1;
+    }
+
+    std::error_code ec;
+    const fs::path shown = fs::absolute(dir, ec);
+    const std::string shownStr = ec ? dir : shown.string();
+
+    if (foreground) {
+        // Debug/script mode: block here, Ctrl+C or unmount to lock.
+        std::cout << "vault unlocked: " << shownStr << " on "
+                  << static_cast<char>(letter) << ": (foreground serve)\n";
+        const int rc = shack::serve::Run(dir, masterKey, letter);
+        sodium_memzero(masterKey, sizeof masterKey);
+        return rc;
+    }
+
+    const HANDLE child = SpawnServe(dir, letter, masterKey, error);
     sodium_memzero(masterKey, sizeof masterKey);
-    return rc;
+    if (child == INVALID_HANDLE_VALUE) {
+        std::cerr << "shack mount: " << error << "\n";
+        return 1;
+    }
+
+    // Wait for the child's pipe to answer with its drive letter.
+    wchar_t liveLetter = 0;
+    bool up = false;
+    for (int i = 0; i < 100; ++i) {
+        if (WaitForSingleObject(child, 0) == WAIT_OBJECT_0) {
+            DWORD code = 1;
+            GetExitCodeProcess(child, &code);
+            std::cerr << "shack mount: serve exited early (code " << code
+                      << "); see messages above\n";
+            CloseHandle(child);
+            return 1;
+        }
+        std::string qerr;
+        if (shack::serve::RequestDriveLetter(dir, liveLetter, qerr)) {
+            up = true;
+            break;
+        }
+        Sleep(100);
+    }
+    CloseHandle(child);
+    if (!up) {
+        std::cerr << "shack mount: serve did not come up in time\n";
+        return 1;
+    }
+    std::cout << "vault unlocked: " << shownStr << "\n"
+              << "drive " << static_cast<char>(liveLetter ? liveLetter : letter)
+              << ": ready (read-only); 'shack unmount' to lock\n";
+    return 0;
+}
+
+// Internal: the detached background host spawned by mount. Not for
+// direct use; the master key arrives as 32 raw bytes on stdin.
+int CmdServe(int argc, char** argv) {
+    std::string dir;
+    wchar_t letter = 0;
+    bool keyStdin = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--key-stdin") {
+            keyStdin = true;
+        } else if (arg == "--drive") {
+            if (i + 1 >= argc || std::strlen(argv[i + 1]) != 1) {
+                std::cerr << "shack serve: --drive needs a letter\n";
+                return 1;
+            }
+            letter = static_cast<wchar_t>(
+                std::toupper(static_cast<unsigned char>(argv[++i][0])));
+        } else if (arg == "--foreground") {
+            // Debug helper: run in this console instead of detached,
+            // reading the key from stdin as usual.
+        } else if (!arg.empty() && arg[0] == '-') {
+            std::cerr << "shack serve: unknown option: " << arg << "\n";
+            return 1;
+        } else if (dir.empty()) {
+            dir = arg;
+        } else {
+            std::cerr << "shack serve: unexpected argument: " << arg << "\n";
+            return 1;
+        }
+    }
+    if (dir.empty() || !keyStdin) {
+        std::cerr << "usage: shack serve <vault-dir> --key-stdin "
+                     "[--drive X]   (internal)\n";
+        return 1;
+    }
+    std::uint8_t unused[shack::kKeyBytes]{};
+    return shack::serve::Run(dir, unused, letter,
+                             shack::serve::KeySource::Stdin);
 }
 
 int CmdUnmount(int argc, char** argv) {
-    if (argc != 3) {
-        std::cerr << "usage: shack unmount <vault-dir>\n";
-        return 1;
+    std::string dir;
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (!arg.empty() && arg[0] == '-') {
+            std::cerr << "shack unmount: unknown option: " << arg << "\n";
+            return 1;
+        }
+        if (!dir.empty()) {
+            std::cerr << "shack unmount: unexpected argument: " << arg
+                      << "\n";
+            return 1;
+        }
+        dir = arg;
+    }
+    if (dir.empty()) {
+        dir = ".";
     }
     std::string error;
-    if (!shack::serve::RequestStop(argv[2], error)) {
+    if (!shack::serve::RequestStop(dir, error)) {
         std::cerr << "shack unmount: " << error << "\n";
         return 1;
     }
-    std::cout << "vault locked: " << argv[2] << "\n";
+    std::error_code ec;
+    const fs::path shown = fs::absolute(dir, ec);
+    std::cout << "vault locked: " << (ec ? dir : shown.string()) << "\n";
     return 0;
 }
 
 int CmdImport(int argc, char** argv) {
-    if (argc < 4) {
-        std::cerr << "usage: shack import <vault-dir> <src>...\n";
+    // The first argument names the vault only if it is an initialized
+    // vault directory (.shack/vault present); anything else is a source
+    // and the vault defaults to the current directory, git-style.
+    std::vector<std::string> positional;
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (!arg.empty() && arg[0] == '-') {
+            std::cerr << "shack import: unknown option: " << arg << "\n";
+            return 1;
+        }
+        positional.push_back(arg);
+    }
+    std::string dir = ".";
+    std::size_t first = 0;
+    if (!positional.empty()) {
+        std::error_code probe;
+        const fs::path marker =
+            fs::path(positional[0]) / ".shack" / "vault";
+        if (fs::is_regular_file(marker, probe)) {
+            dir = positional[0];
+            first = 1;
+        }
+    }
+    if (first >= positional.size()) {
+        std::cerr << "usage: shack import [<vault-dir>] <src>...\n"
+                  << "       run inside the vault: shack import <src>...\n";
         return 1;
     }
-    const fs::path dir = argv[2];
     std::uint8_t masterKey[shack::kKeyBytes];
     std::string error;
     if (!shack::serve::RequestMasterKey(dir, masterKey, error)) {
@@ -196,15 +499,35 @@ int CmdImport(int argc, char** argv) {
         return 1;
     }
 
+    // Guard against importing the vault into itself (e.g. a parent folder
+    // that contains it): never encrypt files already inside the vault.
+    std::error_code canonEc;
+    const fs::path vaultCanon = fs::weakly_canonical(dir, canonEc);
+    const auto insideVault = [&](const fs::path& p) {
+        if (canonEc) return false;
+        std::error_code ec;
+        const fs::path c = fs::weakly_canonical(p, ec);
+        if (ec) return false;
+        auto vi = vaultCanon.begin();
+        auto pi = c.begin();
+        for (; vi != vaultCanon.end(); ++vi, ++pi) {
+            if (pi == c.end() || *vi != *pi) return false;
+        }
+        return true;
+    };
+
     int failures = 0;
-    for (int i = 3; i < argc; ++i) {
-        const fs::path src = argv[i];
+    for (std::size_t i = first; i < positional.size(); ++i) {
+        const fs::path src = positional[i];
         std::error_code ec;
         if (fs::is_directory(src, ec)) {
             // Recursive import: mirror the tree, containers at the leaves.
             for (const auto& entry :
                  fs::recursive_directory_iterator(src, ec)) {
                 if (!entry.is_regular_file()) {
+                    continue;
+                }
+                if (insideVault(entry.path())) {
                     continue;
                 }
                 const fs::path rel =
@@ -221,6 +544,12 @@ int CmdImport(int argc, char** argv) {
                 }
             }
         } else if (fs::is_regular_file(src, ec)) {
+            if (insideVault(src)) {
+                std::cerr << "shack import: source is inside the vault: "
+                          << src.string() << "\n";
+                ++failures;
+                continue;
+            }
             std::string err;
             if (!shack::container::ImportFile(src, dir, masterKey, err)) {
                 std::cerr << "shack import: " << src.string() << ": "
@@ -263,7 +592,10 @@ int main(int argc, char** argv) {
     if (cmd == "import") {
         return CmdImport(argc, argv);
     }
-    if (cmd == "list" || cmd == "status" || cmd == "serve") {
+    if (cmd == "serve") {
+        return CmdServe(argc, argv);
+    }
+    if (cmd == "list" || cmd == "status") {
         std::cout << "shack " << cmd << ": not implemented yet\n";
         return 2;
     }

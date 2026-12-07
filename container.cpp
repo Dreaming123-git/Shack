@@ -49,25 +49,29 @@ bool IsContainer(const fs::path& dir) {
            std::memcmp(magic, kMetaMagic, 8) == 0;
 }
 
-bool ImportFile(const fs::path& srcFile, const fs::path& destDir,
-                const std::uint8_t masterKey[kKeyBytes], std::string& error) {
-    std::error_code ec;
-    if (!fs::is_regular_file(srcFile, ec)) {
-        error = "not a regular file: " + srcFile.string();
+bool PeekPlainSize(const fs::path& containerDir, std::uint64_t& sizeOut) {
+    std::ifstream meta(containerDir / "meta", std::ios::binary);
+    if (!meta) {
         return false;
     }
-    const fs::path container = destDir / srcFile.filename();
-    if (fs::exists(container, ec)) {
-        error = "already exists (use --force in the future): " +
-                container.string();
+    std::uint8_t header[kMetaHeaderBytes];
+    meta.read(reinterpret_cast<char*>(header), sizeof header);
+    if (meta.gcount() != static_cast<std::streamsize>(sizeof header) ||
+        std::memcmp(header, kMetaMagic, 8) != 0 ||
+        header[8] != kFormatVersion) {
         return false;
     }
-    fs::create_directories(destDir, ec);
-    if (ec) {
-        error = "cannot create destination: " + ec.message();
-        return false;
-    }
+    sizeOut = GetU64(header + 10);
+    return true;
+}
 
+namespace {
+
+// Build a complete container (meta + data) in tmpDir from srcFile.
+bool StageContainer(const fs::path& srcFile, const fs::path& tmpDir,
+                    const std::uint8_t masterKey[kKeyBytes],
+                    std::string& error) {
+    std::error_code ec;
     const std::uint64_t plainSize = fs::file_size(srcFile, ec);
     if (ec) {
         error = "cannot stat source: " + ec.message();
@@ -89,16 +93,6 @@ bool ImportFile(const fs::path& srcFile, const fs::path& destDir,
         wrappedLen != kKeyBytes + kTagBytes) {
         sodium_memzero(fileKey, sizeof fileKey);
         error = "per-file key wrapping failed";
-        return false;
-    }
-
-    const fs::path tmpDir = destDir / (srcFile.filename().string() +
-                                       ".shack-tmp");
-    fs::remove_all(tmpDir, ec);
-    fs::create_directories(tmpDir, ec);
-    if (ec) {
-        sodium_memzero(fileKey, sizeof fileKey);
-        error = "cannot stage container: " + ec.message();
         return false;
     }
 
@@ -176,7 +170,42 @@ bool ImportFile(const fs::path& srcFile, const fs::path& destDir,
         }
     }
     sodium_memzero(fileKey, sizeof fileKey);
+    return true;
+}
 
+}  // namespace
+
+bool ImportFile(const fs::path& srcFile, const fs::path& destDir,
+                const std::uint8_t masterKey[kKeyBytes], std::string& error) {
+    std::error_code ec;
+    if (!fs::is_regular_file(srcFile, ec)) {
+        error = "not a regular file: " + srcFile.string();
+        return false;
+    }
+    const fs::path container = destDir / srcFile.filename();
+    if (fs::exists(container, ec)) {
+        error = "already exists (use --force in the future): " +
+                container.string();
+        return false;
+    }
+    fs::create_directories(destDir, ec);
+    if (ec) {
+        error = "cannot create destination: " + ec.message();
+        return false;
+    }
+    const fs::path tmpDir = destDir / (srcFile.filename().string() +
+                                       ".shack-tmp");
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+    if (ec) {
+        error = "cannot stage container: " + ec.message();
+        return false;
+    }
+    if (!StageContainer(srcFile, tmpDir, masterKey, error)) {
+        std::error_code ec2;
+        fs::remove_all(tmpDir, ec2);
+        return false;
+    }
     // Preserve the source mtime on the container folder (plaintext metadata).
     const auto srcTime = fs::last_write_time(srcFile, ec);
     fs::rename(tmpDir, container, ec);
@@ -189,6 +218,49 @@ bool ImportFile(const fs::path& srcFile, const fs::path& destDir,
     if (!ec) {
         fs::last_write_time(container, srcTime, ec);
     }
+    return true;
+}
+
+bool AdoptFile(const fs::path& srcFile,
+               const std::uint8_t masterKey[kKeyBytes], std::string& error) {
+    std::error_code ec;
+    if (!fs::is_regular_file(srcFile, ec)) {
+        error = "not a regular file: " + srcFile.string();
+        return false;
+    }
+    // The container takes the plaintext's exact name and place.
+    const fs::path container = srcFile;
+    const fs::path tmpDir =
+        srcFile.parent_path() / (srcFile.filename().string() + ".shack-tmp");
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+    if (ec) {
+        error = "cannot stage container: " + ec.message();
+        return false;
+    }
+    if (!StageContainer(srcFile, tmpDir, masterKey, error)) {
+        std::error_code ec2;
+        fs::remove_all(tmpDir, ec2);
+        return false;
+    }
+    const auto srcTime = fs::last_write_time(srcFile, ec);
+    // Container is complete: only now remove the plaintext, then commit.
+    const bool removed = fs::remove(srcFile, ec);
+    if (!removed || ec) {
+        std::error_code ec2;
+        fs::remove_all(tmpDir, ec2);
+        error = "cannot remove plaintext after encrypting: " + ec.message();
+        return false;
+    }
+    fs::rename(tmpDir, container, ec);
+    if (ec) {
+        // Plaintext already gone; keep the staged container recoverable.
+        error = "plaintext removed but commit failed; encrypted data kept "
+                "at " + tmpDir.string() + ": " + ec.message();
+        return false;
+    }
+    std::error_code ec2;
+    fs::last_write_time(container, srcTime, ec2);
     return true;
 }
 

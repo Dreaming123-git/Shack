@@ -1,8 +1,10 @@
 #include "shack/serve.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <string>
 #include <vector>
 
@@ -16,6 +18,8 @@
 #include <sddl.h>
 
 #include <sodium.h>
+
+#include "shack/drive.h"
 
 namespace shack::serve {
 namespace {
@@ -171,7 +175,41 @@ bool IsRunning(const fs::path& vaultDir) {
     return ok && status == 0;
 }
 
-int Run(const fs::path& vaultDir, const std::uint8_t masterKey[kKeyBytes]) {
+int Run(const fs::path& vaultDir, const std::uint8_t masterKey[kKeyBytes],
+        wchar_t driveLetter, KeySource keyIn, std::string* startupError) {
+    const auto fail = [&](const std::string& msg) {
+        if (startupError) *startupError = msg;
+        std::fprintf(stderr, "shack serve: %s\n", msg.c_str());
+        return 1;
+    };
+
+    std::uint8_t key[kKeyBytes];
+    if (keyIn == KeySource::Stdin) {
+        // Detached spawn: the parent writes exactly 32 raw key bytes to
+        // our stdin over an anonymous pipe (never argv).
+        HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+        DWORD done = 0;
+        if (in == INVALID_HANDLE_VALUE ||
+            !ReadFile(in, key, kKeyBytes, &done, nullptr) ||
+            done != kKeyBytes) {
+            return fail("cannot read master key from stdin");
+        }
+    } else {
+        std::memcpy(key, masterKey, kKeyBytes);
+    }
+
+    // Host the read-only drive before accepting clients, so a live pipe
+    // always implies a live drive.
+    drive::Handle* driveHandle = nullptr;
+    if (driveLetter != 0) {
+        std::string derr;
+        driveHandle = drive::Start(vaultDir, key, driveLetter, derr);
+        if (!driveHandle) {
+            sodium_memzero(key, sizeof key);
+            return fail(derr);
+        }
+    }
+
     const std::wstring name = PipeName(vaultDir);
     const std::string abs = fs::absolute(vaultDir).string();
 
@@ -188,9 +226,6 @@ int Run(const fs::path& vaultDir, const std::uint8_t masterKey[kKeyBytes]) {
         std::ofstream pf(PidFile(vaultDir), std::ios::trunc);
         pf << GetCurrentProcessId();
     }
-
-    std::uint8_t key[kKeyBytes];
-    std::memcpy(key, masterKey, kKeyBytes);
 
     bool stopping = false;
     while (!stopping) {
@@ -233,6 +268,11 @@ int Run(const fs::path& vaultDir, const std::uint8_t masterKey[kKeyBytes]) {
         } else if (op == 3) {
             SendResponse(h, 0, "");
             stopping = true;
+        } else if (op == 4) {
+            SendResponse(h, 0, driveLetter
+                                   ? std::string(1,
+                                                 static_cast<char>(driveLetter))
+                                   : std::string());
         } else {
             SendResponse(h, 1, "unknown op");
         }
@@ -242,6 +282,7 @@ int Run(const fs::path& vaultDir, const std::uint8_t masterKey[kKeyBytes]) {
     }
 
     sodium_memzero(key, sizeof key);
+    drive::Stop(driveHandle);
     std::error_code ec;
     fs::remove(PidFile(vaultDir), ec);
     if (sd) LocalFree(sd);
@@ -300,6 +341,35 @@ bool RequestStop(const fs::path& vaultDir, std::string& error) {
     if (status != 0) {
         error = payload.empty() ? "serve error" : payload;
         return false;
+    }
+    return true;
+}
+
+bool RequestDriveLetter(const fs::path& vaultDir, wchar_t& letterOut,
+                        std::string& error) {
+    letterOut = 0;
+    const std::wstring name = PipeName(vaultDir);
+    HANDLE h = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        error = "vault is not unlocked (no serve running)";
+        return false;
+    }
+    const std::string abs = fs::absolute(vaultDir).string();
+    std::uint8_t status = 1;
+    std::string payload;
+    const bool ok = SendRequest(h, 4, abs) && RecvResponse(h, status, payload);
+    CloseHandle(h);
+    if (!ok) {
+        error = "serve connection failed";
+        return false;
+    }
+    if (status != 0) {
+        error = payload.empty() ? "serve error" : payload;
+        return false;
+    }
+    if (!payload.empty()) {
+        letterOut = static_cast<wchar_t>(payload[0]);
     }
     return true;
 }

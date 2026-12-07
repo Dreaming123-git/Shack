@@ -22,8 +22,20 @@ bool ImportFile(const std::filesystem::path& srcFile,
                 const std::filesystem::path& destDir,
                 const std::uint8_t masterKey[kKeyBytes], std::string& error);
 
+// Adopt a plaintext file that already sits at its destination (the mount
+// adopt gate): encrypt to a staging container, delete the plaintext only
+// after the container is complete, then rename the container into place.
+// On failure the plaintext is left untouched.
+bool AdoptFile(const std::filesystem::path& srcFile,
+               const std::uint8_t masterKey[kKeyBytes], std::string& error);
+
 // True if dir is a container (holds a meta file with kMetaMagic).
 bool IsContainer(const std::filesystem::path& dir);
+
+// Read the plaintext size from the meta header without any key (the size
+// field is plaintext by design, so a locked vault can be browsed).
+bool PeekPlainSize(const std::filesystem::path& containerDir,
+                   std::uint64_t& sizeOut);
 
 struct Info {
     std::uint64_t plainSize = 0;
