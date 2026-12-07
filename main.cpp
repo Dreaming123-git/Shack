@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -568,6 +569,99 @@ int CmdImport(int argc, char** argv) {
     return failures ? 1 : 0;
 }
 
+// Browse the vault without unlocking: names, structure and plaintext sizes
+// come from the container meta headers, no passphrase needed.
+int CmdList(int argc, char** argv) {
+    std::string dir;
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (!arg.empty() && arg[0] == '-') {
+            std::cerr << "shack list: unknown option: " << arg << "\n";
+            return 1;
+        }
+        if (!dir.empty()) {
+            std::cerr << "shack list: unexpected argument: " << arg << "\n";
+            return 1;
+        }
+        dir = arg;
+    }
+    if (dir.empty()) {
+        dir = ".";
+    }
+    std::error_code ec;
+    if (!fs::is_regular_file(fs::path(dir) / ".shack" / "vault", ec)) {
+        std::cerr << "shack list: not a vault (no .shack/vault): " << dir
+                  << "\n";
+        return 1;
+    }
+
+    std::vector<shack::container::ListEntry> entries;
+    std::string error;
+    if (!shack::container::ListTree(dir, entries, error)) {
+        std::cerr << "shack list: " << error << "\n";
+        return 1;
+    }
+
+    std::error_code absEc;
+    const fs::path shown = fs::absolute(dir, absEc);
+    const std::string shownStr = absEc ? dir : shown.string();
+    wchar_t letter = 0;
+    std::string qerr;
+    const bool unlocked = shack::serve::RequestDriveLetter(dir, letter, qerr);
+    std::cout << "vault: " << shownStr;
+    if (unlocked && letter != 0) {
+        std::cout << " (unlocked, drive " << static_cast<char>(letter) << ":)";
+    } else if (unlocked) {
+        std::cout << " (unlocked)";
+    } else {
+        std::cout << " (locked)";
+    }
+    std::cout << "\n";
+
+    std::uint64_t files = 0, dirs = 0, bytes = 0;
+    for (const auto& e : entries) {
+        if (e.isDir) {
+            ++dirs;
+            std::cout << "     <dir>  " << e.relPath.string() << "\n";
+        } else {
+            ++files;
+            bytes += e.plainSize;
+            std::cout << std::setw(10) << e.plainSize << "  "
+                      << e.relPath.string() << "\n";
+        }
+    }
+    std::cout << files << " file(s), " << dirs << " dir(s), " << bytes
+              << " byte(s) total\n";
+    return 0;
+}
+
+// Machine-wide: enumerate every running serve via the pipe namespace.
+int CmdStatus(int argc, char** argv) {
+    for (int i = 2; i < argc; ++i) {
+        std::cerr << "shack status: unexpected argument: " << argv[i] << "\n";
+        return 1;
+    }
+    std::vector<shack::serve::RunningServe> running;
+    std::string error;
+    if (!shack::serve::ListRunning(running, error)) {
+        std::cerr << "shack status: " << error << "\n";
+        return 1;
+    }
+    if (running.empty()) {
+        std::cout << "no vaults are mounted\n";
+        return 0;
+    }
+    std::cout << "drive   pid    vault\n";
+    for (const auto& rs : running) {
+        const std::string drive =
+            rs.letter ? std::string(1, static_cast<char>(rs.letter)) + ":"
+                      : "-";
+        std::cout << std::left << std::setw(8) << drive << std::setw(7)
+                  << rs.pid << rs.vaultDir.string() << "\n";
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -592,12 +686,14 @@ int main(int argc, char** argv) {
     if (cmd == "import") {
         return CmdImport(argc, argv);
     }
+    if (cmd == "list") {
+        return CmdList(argc, argv);
+    }
+    if (cmd == "status") {
+        return CmdStatus(argc, argv);
+    }
     if (cmd == "serve") {
         return CmdServe(argc, argv);
-    }
-    if (cmd == "list" || cmd == "status") {
-        std::cout << "shack " << cmd << ": not implemented yet\n";
-        return 2;
     }
     std::cerr << "unknown command: " << cmd << "\n";
     PrintUsage();

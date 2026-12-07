@@ -17,8 +17,8 @@ everything is ciphertext again.
 
 ## Status
 
-Pre-alpha. Working today: `init`, `import`, and the full `mount`/`unmount`
-lifecycle with a read-only WinFsp drive. `list` and `status` are next.
+Pre-alpha. Working today: `init`, `import`, `list`, `status`, and the full
+`mount`/`unmount` lifecycle with a read-only WinFsp drive.
 
 ## Using
 
@@ -28,6 +28,8 @@ Run inside the vault folder to omit paths, git-style:
 shack init              # create a vault in the current folder
 shack mount             # unlock; spawns a background host and a drive
 shack import ..\photos  # encrypt files/folders into the unlocked vault
+shack list              # browse names/sizes without unlocking
+shack status            # show mounted vaults (drive, pid, path)
 shack unmount           # lock; the drive disappears
 ```
 

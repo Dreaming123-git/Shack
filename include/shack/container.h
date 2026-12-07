@@ -37,6 +37,23 @@ bool IsContainer(const std::filesystem::path& dir);
 bool PeekPlainSize(const std::filesystem::path& containerDir,
                    std::uint64_t& sizeOut);
 
+// One entry of the no-key browse view (shack list). Containers appear as
+// files named like the original, sized by the plaintext meta field; real
+// directories appear as directories. Vault internals (.shack, *.shack-tmp)
+// and stray plaintext files are not part of the view, matching the drive.
+struct ListEntry {
+    std::filesystem::path relPath;  // relative to the vault root
+    bool isDir = false;
+    std::uint64_t plainSize = 0;    // meaningful for files only
+};
+
+// Walk vaultDir without any key, depth-first, entries sorted
+// case-insensitively within each directory. Fails if vaultDir is not a
+// directory or cannot be read. A container with an unreadable meta header
+// is reported as an error rather than silently dropped.
+bool ListTree(const std::filesystem::path& vaultDir,
+              std::vector<ListEntry>& out, std::string& error);
+
 struct Info {
     std::uint64_t plainSize = 0;
     std::uint64_t blockCount = 0;

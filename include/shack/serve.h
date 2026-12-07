@@ -10,6 +10,8 @@
 //   op 2 = ping          (payload empty)
 //   op 3 = stop          (payload empty; serve exits after responding)
 //   op 4 = get drive     (payload = "X" letter, or empty if no drive)
+//   op 5 = status        (payload = u8 letter(0 if none) | u32 pid |
+//                         u32 pathLen | vaultPath bytes)
 //   status 0 = ok, 1 = error (payload = UTF-8 message)
 #ifndef SHACK_SERVE_H
 #define SHACK_SERVE_H
@@ -17,6 +19,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 #include "shack/format.h"
 
@@ -54,6 +57,19 @@ bool RequestDriveLetter(const std::filesystem::path& vaultDir,
 
 // True if a serve process appears to be running for this vault.
 bool IsRunning(const std::filesystem::path& vaultDir);
+
+// One live serve discovered by scanning the system named-pipe namespace.
+struct RunningServe {
+    wchar_t letter = 0;               // 0 if the serve hosts no drive
+    std::uint32_t pid = 0;
+    std::filesystem::path vaultDir;   // absolute, as the serve knows it
+};
+
+// Client: enumerate every running shack serve on this machine by scanning
+// \\.\pipe\shack-* and asking each for its status (op 5). Pipes that do not
+// answer are skipped. Sorted by drive letter then vault path. Machine-wide
+// query; takes no vault argument.
+bool ListRunning(std::vector<RunningServe>& out, std::string& error);
 
 }  // namespace shack::serve
 

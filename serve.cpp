@@ -1,5 +1,6 @@
 #include "shack/serve.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -258,23 +259,48 @@ int Run(const fs::path& vaultDir, const std::uint8_t masterKey[kKeyBytes],
         }
         if (!ok) {
             SendResponse(h, 1, "malformed request");
-        } else if (reqPath != abs) {
-            SendResponse(h, 1, "vault path mismatch");
-        } else if (op == 1) {
-            SendResponse(h, 0, std::string(reinterpret_cast<const char*>(key),
-                                           kKeyBytes));
-        } else if (op == 2) {
-            SendResponse(h, 0, "");
-        } else if (op == 3) {
-            SendResponse(h, 0, "");
-            stopping = true;
-        } else if (op == 4) {
-            SendResponse(h, 0, driveLetter
-                                   ? std::string(1,
-                                                 static_cast<char>(driveLetter))
-                                   : std::string());
         } else {
-            SendResponse(h, 1, "unknown op");
+            // Ops 2 (ping) and 5 (status) are discovery queries and need no
+            // vault path; the secret-bearing / state-changing ops must name
+            // the exact vault this serve hosts.
+            const bool pathOk = (op == 2 || op == 5) || reqPath == abs;
+            if (!pathOk) {
+                SendResponse(h, 1, "vault path mismatch");
+            } else if (op == 1) {
+                SendResponse(h, 0,
+                             std::string(reinterpret_cast<const char*>(key),
+                                         kKeyBytes));
+            } else if (op == 2) {
+                SendResponse(h, 0, "");
+            } else if (op == 3) {
+                SendResponse(h, 0, "");
+                stopping = true;
+            } else if (op == 4) {
+                SendResponse(h, 0, driveLetter
+                                       ? std::string(1, static_cast<char>(
+                                                          driveLetter))
+                                       : std::string());
+            } else if (op == 5) {
+                // Machine-wide status query: drive letter, PID, vault path.
+                // Path-independent: the caller discovers the path from us.
+                std::string body;
+                body.push_back(static_cast<char>(driveLetter));
+                const std::uint32_t pid = GetCurrentProcessId();
+                for (int i = 0; i < 4; ++i) {
+                    body.push_back(
+                        static_cast<char>((pid >> (8 * i)) & 0xff));
+                }
+                const std::uint32_t plen =
+                    static_cast<std::uint32_t>(abs.size());
+                for (int i = 0; i < 4; ++i) {
+                    body.push_back(
+                        static_cast<char>((plen >> (8 * i)) & 0xff));
+                }
+                body += abs;
+                SendResponse(h, 0, body);
+            } else {
+                SendResponse(h, 1, "unknown op");
+            }
         }
         FlushFileBuffers(h);
         DisconnectNamedPipe(h);
@@ -371,6 +397,58 @@ bool RequestDriveLetter(const fs::path& vaultDir, wchar_t& letterOut,
     if (!payload.empty()) {
         letterOut = static_cast<wchar_t>(payload[0]);
     }
+    return true;
+}
+
+bool ListRunning(std::vector<RunningServe>& out, std::string& error) {
+    out.clear();
+    // The pipe namespace is enumerable: a live serve's control pipe exists
+    // exactly while it runs, so scanning it finds every mounted vault
+    // without a registry file (and never sees stale serve.pid fossils).
+    WIN32_FIND_DATAW fd{};
+    HANDLE find = FindFirstFileW(L"\\\\.\\pipe\\shack-*", &fd);
+    if (find == INVALID_HANDLE_VALUE) {
+        const DWORD e = GetLastError();
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_NO_MORE_FILES) {
+            return true;  // no shack pipes at all
+        }
+        error = "cannot enumerate pipe namespace (error " +
+                std::to_string(e) + ")";
+        return false;
+    }
+    do {
+        const std::wstring name = std::wstring(L"\\\\.\\pipe\\") + fd.cFileName;
+        HANDLE h = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+                               nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        std::uint8_t status = 1;
+        std::string payload;
+        // op 5 is path-independent: the vault path is part of the answer,
+        // so the request carries an empty path.
+        const bool ok = SendRequest(h, 5, "") && RecvResponse(h, status, payload);
+        CloseHandle(h);
+        if (!ok || status != 0 || payload.size() < 9) continue;
+        const auto getU32 = [&](std::size_t off) {
+            std::uint32_t v = 0;
+            for (int i = 3; i >= 0; --i) {
+                v = (v << 8) | static_cast<std::uint8_t>(payload[off + i]);
+            }
+            return v;
+        };
+        const std::uint32_t pathLen = getU32(5);
+        if (payload.size() != 9 + static_cast<std::size_t>(pathLen)) continue;
+        RunningServe rs;
+        rs.letter = static_cast<wchar_t>(static_cast<std::uint8_t>(payload[0]));
+        rs.pid = getU32(1);
+        rs.vaultDir = fs::path(payload.substr(9, pathLen));
+        out.push_back(std::move(rs));
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+    std::sort(out.begin(), out.end(),
+              [](const RunningServe& a, const RunningServe& b) {
+                  if (a.letter != b.letter) return a.letter < b.letter;
+                  return a.vaultDir < b.vaultDir;
+              });
     return true;
 }
 

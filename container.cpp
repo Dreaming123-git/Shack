@@ -1,6 +1,7 @@
 #include "shack/container.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <fstream>
 
@@ -63,6 +64,97 @@ bool PeekPlainSize(const fs::path& containerDir, std::uint64_t& sizeOut) {
     }
     sizeOut = GetU64(header + 10);
     return true;
+}
+
+namespace {
+
+// Vault internals and staging leftovers, hidden exactly like on the drive
+// (case-insensitive). Real paths named "meta"/"data" stay visible: the
+// container boundary, not the name, protects container innards.
+bool IsHiddenName(const std::string& name) {
+    const auto eqIgnoreCase = [](const std::string& a, const char* b) {
+        const std::size_t n = std::strlen(b);
+        if (a.size() != n) return false;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                std::tolower(static_cast<unsigned char>(b[i]))) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (eqIgnoreCase(name, ".shack")) return true;
+    return name.size() > 10 &&
+           eqIgnoreCase(name.substr(name.size() - 10), ".shack-tmp");
+}
+
+// Depth-first walk; containers are leaves. Returns false on unreadable
+// directories or containers with a broken meta header.
+bool WalkList(const fs::path& dir, const fs::path& rel,
+              std::vector<ListEntry>& out, std::string& error) {
+    std::error_code ec;
+    std::vector<fs::directory_entry> entries;
+    for (const auto& e : fs::directory_iterator(dir, ec)) {
+        entries.push_back(e);
+    }
+    if (ec) {
+        error = "cannot read directory " + dir.string() + ": " + ec.message();
+        return false;
+    }
+    std::sort(entries.begin(), entries.end(),
+              [](const fs::directory_entry& a, const fs::directory_entry& b) {
+                  const std::string x = a.path().filename().string();
+                  const std::string y = b.path().filename().string();
+                  const auto lower = [](std::string s) {
+                      for (char& c : s) {
+                          c = static_cast<char>(
+                              std::tolower(static_cast<unsigned char>(c)));
+                      }
+                      return s;
+                  };
+                  return lower(x) < lower(y);
+              });
+    for (const auto& e : entries) {
+        const std::string name = e.path().filename().string();
+        if (IsHiddenName(name)) continue;
+        const fs::path childRel = rel.empty() ? fs::path(name) : rel / name;
+        if (IsContainer(e.path())) {
+            ListEntry le;
+            le.relPath = childRel;
+            le.isDir = false;
+            if (!PeekPlainSize(e.path(), le.plainSize)) {
+                error = "corrupt container (unreadable meta): " +
+                        e.path().string();
+                return false;
+            }
+            out.push_back(std::move(le));
+            continue;  // container innards are not part of the view
+        }
+        if (e.is_directory(ec)) {
+            ListEntry le;
+            le.relPath = childRel;
+            le.isDir = true;
+            out.push_back(std::move(le));
+            if (!WalkList(e.path(), childRel, out, error)) return false;
+        }
+        // Stray plaintext files are not part of the view (adopt gate
+        // invariant); a locked vault may hold them, but list shows the
+        // decrypted view only.
+    }
+    return true;
+}
+
+}  // namespace
+
+bool ListTree(const fs::path& vaultDir, std::vector<ListEntry>& out,
+              std::string& error) {
+    out.clear();
+    std::error_code ec;
+    if (!fs::is_directory(vaultDir, ec)) {
+        error = "not a directory: " + vaultDir.string();
+        return false;
+    }
+    return WalkList(vaultDir, fs::path(), out, error);
 }
 
 namespace {
