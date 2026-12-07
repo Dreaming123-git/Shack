@@ -26,13 +26,16 @@ function Check([bool]$cond, [string]$what) {
 
 # Run shack, capture stdout+stderr and the exit code.
 function Invoke-Shack([string[]]$argv, [string]$stdin) {
-    $out = $null
+    # Assign inside the function so stderr ErrorRecords (2>&1) cannot leak
+    # into the function's output stream and turn the return value into an
+    # array (a Windows PowerShell 5.1 member-enumeration trap).
     if ($null -ne $stdin) {
-        $out = ($stdin | & $Shack @argv 2>&1 | Out-String)
+        $text = $stdin | & $Shack @argv 2>&1 | Out-String
     } else {
-        $out = (& $Shack @argv 2>&1 | Out-String)
+        $text = & $Shack @argv 2>&1 | Out-String
     }
-    return @{ Text = $out; Code = $LASTEXITCODE }
+    $code = $LASTEXITCODE
+    return @{ Text = $text; Code = $code }
 }
 
 $tmp = Join-Path $env:TEMP ("shack_e2e_list_status_" + $PID)
@@ -103,7 +106,9 @@ try {
     Check ($r.Text -match [regex]::Escape("$bigSize")) "locked list still shows sizes"
 
     $r = Invoke-Shack @("status") $null
-    Check ($r.Text -match "no vaults are mounted") "status empty after unmount"
+    # status is machine-wide; other vaults (e.g. the developer's own mount)
+    # may legitimately be listed. Assert only that THIS vault is gone.
+    Check ($r.Text -notmatch [regex]::Escape($vault)) "status no longer lists this vault"
 
     # Negative cases.
     $r = Invoke-Shack @("list", $tmp) $null
@@ -111,6 +116,13 @@ try {
     Check ($r.Text -match "not a vault") "list on non-vault explains why"
     $r = Invoke-Shack @("status", "foo") $null
     Check ($r.Code -eq 1) "status with argument exits 1"
+    # From the vault's parent (not a vault), import must say "not a vault",
+    # not the misleading "not unlocked".
+    Push-Location $tmp
+    $r = Invoke-Shack @("import", (Join-Path $src "note.txt")) $null
+    Pop-Location
+    Check ($r.Code -eq 1) "import from non-vault cwd exits 1"
+    Check ($r.Text -match "not a vault") "import from non-vault cwd explains why"
 
     # Regression: a vault path typed with trailing backslashes must mount,
     # list and unmount just like the clean path (command-line quote escaping

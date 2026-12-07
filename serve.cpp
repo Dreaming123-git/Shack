@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -42,24 +43,56 @@ fs::path CanonicalVaultPath(const fs::path& vaultDir) {
     return fs::path(s);
 }
 
-// Pipe name derived from the absolute vault path so each vault has its own
-// channel. Restricted to the current user via the security descriptor.
-std::wstring PipeName(const fs::path& vaultDir) {
+fs::path PidFile(const fs::path& vaultDir) {
+    return vaultDir / ".shack" / "serve.pid";
+}
+
+// Machine-wide vault registry: one marker file per running serve, named by
+// the pipe-name hash, holding the canonical vault path. status reads these
+// instead of enumerating the pipe namespace (which proved unreliable across
+// process generations); a marker whose pipe does not answer is a fossil and
+// is removed.
+fs::path RegistryDir() {
+    wchar_t buf[MAX_PATH * 2];
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf,
+                                            static_cast<DWORD>(std::size(buf)));
+    if (n == 0 || n >= std::size(buf)) return fs::path();
+    return fs::path(buf) / "shack" / "vaults";
+}
+
+std::wstring PipeHash(const fs::path& vaultDir) {
     const std::string abs = CanonicalVaultPath(vaultDir).string();
-    // FNV-1a hash keeps the name short and pipe-safe.
     std::uint64_t h = 1469598103934665603ull;
     for (unsigned char c : abs) {
         h ^= c;
         h *= 1099511628211ull;
     }
-    wchar_t buf[64];
-    swprintf(buf, 64, L"\\\\.\\pipe\\shack-%016llx",
-             static_cast<unsigned long long>(h));
+    wchar_t buf[32];
+    swprintf(buf, 32, L"%016llx", static_cast<unsigned long long>(h));
     return std::wstring(buf);
 }
 
-fs::path PidFile(const fs::path& vaultDir) {
-    return vaultDir / ".shack" / "serve.pid";
+void RegisterVault(const fs::path& canonDir) {
+    const fs::path dir = RegistryDir();
+    if (dir.empty()) return;
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    std::ofstream f(dir / (PipeHash(canonDir) + L".vault"), std::ios::trunc);
+    f << canonDir.string();
+}
+
+void UnregisterVault(const fs::path& canonDir) {
+    const fs::path dir = RegistryDir();
+    if (dir.empty()) return;
+    std::error_code ec;
+    fs::remove(dir / (PipeHash(canonDir) + L".vault"), ec);
+}
+
+// Pipe name derived from the absolute vault path so each vault has its own
+// channel. Restricted to the current user via the security descriptor.
+std::wstring PipeName(const fs::path& vaultDir) {
+    // FNV-1a hash keeps the name short and pipe-safe.
+    return L"\\\\.\\pipe\\shack-" + PipeHash(vaultDir);
 }
 
 bool ReadExact(HANDLE h, void* buf, DWORD n) {
@@ -243,6 +276,7 @@ int Run(const fs::path& vaultDir, const std::uint8_t masterKey[kKeyBytes],
         std::ofstream pf(PidFile(canonDir), std::ios::trunc);
         pf << GetCurrentProcessId();
     }
+    RegisterVault(canonDir);
 
     bool stopping = false;
     while (!stopping) {
@@ -327,6 +361,7 @@ int Run(const fs::path& vaultDir, const std::uint8_t masterKey[kKeyBytes],
     drive::Stop(driveHandle);
     std::error_code ec;
     fs::remove(PidFile(canonDir), ec);
+    UnregisterVault(canonDir);
     if (sd) LocalFree(sd);
     return 0;
 }
@@ -418,32 +453,38 @@ bool RequestDriveLetter(const fs::path& vaultDir, wchar_t& letterOut,
 
 bool ListRunning(std::vector<RunningServe>& out, std::string& error) {
     out.clear();
-    // The pipe namespace is enumerable: a live serve's control pipe exists
-    // exactly while it runs, so scanning it finds every mounted vault
-    // without a registry file (and never sees stale serve.pid fossils).
-    WIN32_FIND_DATAW fd{};
-    HANDLE find = FindFirstFileW(L"\\\\.\\pipe\\shack-*", &fd);
-    if (find == INVALID_HANDLE_VALUE) {
-        const DWORD e = GetLastError();
-        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_NO_MORE_FILES) {
-            return true;  // no shack pipes at all
-        }
-        error = "cannot enumerate pipe namespace (error " +
-                std::to_string(e) + ")";
-        return false;
-    }
-    do {
-        const std::wstring name = std::wstring(L"\\\\.\\pipe\\") + fd.cFileName;
+    // Read the vault registry (one marker per running serve), then confirm
+    // each candidate over its control pipe. A marker whose pipe does not
+    // answer belongs to a dead serve: drop it (fossil cleanup).
+    const fs::path reg = RegistryDir();
+    if (reg.empty()) return true;
+    std::error_code ec;
+    if (!fs::is_directory(reg, ec)) return true;
+    for (const auto& entry : fs::directory_iterator(reg, ec)) {
+        if (entry.path().extension() != L".vault") continue;
+        std::ifstream f(entry.path());
+        std::string pathStr;
+        std::getline(f, pathStr);
+        if (pathStr.empty()) continue;
+        const fs::path vaultDir(pathStr);
+        const std::wstring name = PipeName(vaultDir);
         HANDLE h = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
                                nullptr, OPEN_EXISTING, 0, nullptr);
-        if (h == INVALID_HANDLE_VALUE) continue;
+        if (h == INVALID_HANDLE_VALUE) {
+            std::error_code rmEc;
+            fs::remove(entry.path(), rmEc);  // fossil of a dead serve
+            continue;
+        }
         std::uint8_t status = 1;
         std::string payload;
-        // op 5 is path-independent: the vault path is part of the answer,
-        // so the request carries an empty path.
+        // op 5 is path-independent: the vault path is part of the answer.
         const bool ok = SendRequest(h, 5, "") && RecvResponse(h, status, payload);
         CloseHandle(h);
-        if (!ok || status != 0 || payload.size() < 9) continue;
+        if (!ok || status != 0 || payload.size() < 9) {
+            std::error_code rmEc;
+            fs::remove(entry.path(), rmEc);
+            continue;
+        }
         const auto getU32 = [&](std::size_t off) {
             std::uint32_t v = 0;
             for (int i = 3; i >= 0; --i) {
@@ -458,8 +499,7 @@ bool ListRunning(std::vector<RunningServe>& out, std::string& error) {
         rs.pid = getU32(1);
         rs.vaultDir = fs::path(payload.substr(9, pathLen));
         out.push_back(std::move(rs));
-    } while (FindNextFileW(find, &fd));
-    FindClose(find);
+    }
     std::sort(out.begin(), out.end(),
               [](const RunningServe& a, const RunningServe& b) {
                   if (a.letter != b.letter) return a.letter < b.letter;

@@ -143,6 +143,19 @@ bool UnlockWithPrompt(bool stdinMode, const fs::path& dir,
     return ok;
 }
 
+// Every command except init needs an initialized vault. Fail early with a
+// clear message: "not unlocked" would be misleading for a directory that
+// was never a vault (e.g. running import from the vault's parent folder).
+bool RequireVault(const std::string& dir, std::string& error) {
+    std::error_code ec;
+    if (fs::is_regular_file(fs::path(dir) / ".shack" / "vault", ec)) {
+        return true;
+    }
+    error = "not a vault (no .shack/vault): " + dir +
+            "; run inside the vault or pass <vault-dir> (shack init creates one)";
+    return false;
+}
+
 // Collect stray plaintext files in the vault (excluding .shack and any
 // container internals). A mounted vault must contain zero plaintext.
 std::vector<fs::path> ScanPlaintext(const fs::path& dir) {
@@ -394,6 +407,11 @@ int CmdMount(int argc, char** argv) {
     if (dir.empty()) {
         dir = ".";
     }
+    std::string error;
+    if (!RequireVault(dir, error)) {
+        std::cerr << "shack mount: " << error << "\n";
+        return 1;
+    }
     if (shack::serve::IsRunning(dir)) {
         std::cerr << "shack mount: vault is already unlocked\n";
         return 1;
@@ -412,7 +430,6 @@ int CmdMount(int argc, char** argv) {
     }
 
     std::uint8_t masterKey[shack::kKeyBytes];
-    std::string error;
     if (!UnlockWithPrompt(stdinMode, dir, masterKey, error)) {
         std::cerr << "shack mount: " << error << "\n";
         return 1;
@@ -463,11 +480,15 @@ int CmdMount(int argc, char** argv) {
         }
         Sleep(100);
     }
-    CloseHandle(child);
     if (!up) {
+        // Reap the serve we spawned so a failed mount leaves no orphan
+        // holding a drive letter.
+        TerminateProcess(child, 1);
+        CloseHandle(child);
         std::cerr << "shack mount: serve did not come up in time\n";
         return 1;
     }
+    CloseHandle(child);
     std::cout << "vault unlocked: " << shownStr << "\n"
               << "drive " << static_cast<char>(liveLetter ? liveLetter : letter)
               << ": ready (read-only); 'shack unmount' to lock\n";
@@ -533,6 +554,10 @@ int CmdUnmount(int argc, char** argv) {
         dir = ".";
     }
     std::string error;
+    if (!RequireVault(dir, error)) {
+        std::cerr << "shack unmount: " << error << "\n";
+        return 1;
+    }
     if (!shack::serve::RequestStop(dir, error)) {
         std::cerr << "shack unmount: " << error << "\n";
         return 1;
@@ -574,6 +599,10 @@ int CmdImport(int argc, char** argv) {
     }
     std::uint8_t masterKey[shack::kKeyBytes];
     std::string error;
+    if (!RequireVault(dir, error)) {
+        std::cerr << "shack import: " << error << "\n";
+        return 1;
+    }
     if (!shack::serve::RequestMasterKey(dir, masterKey, error)) {
         std::cerr << "shack import: " << error << "\n";
         return 1;
@@ -738,6 +767,7 @@ int CmdStatus(int argc, char** argv) {
         std::cout << std::left << std::setw(8) << drive << std::setw(7)
                   << rs.pid << rs.vaultDir.string() << "\n";
     }
+    std::cout.flush();
     return 0;
 }
 
