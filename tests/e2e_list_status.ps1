@@ -51,24 +51,18 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $src "photos\pic.jpg"),
         ("p" * 777))
 
-    # Pass the passphrase via a file redirected by cmd, not a PowerShell pipe:
-    # piping re-encodes through [Console]::OutputEncoding and can corrupt the
-    # trailing bytes. File redirection also avoids capturing mount's detached
-    # child stdout (which would block a PowerShell pipe until the child exits).
-    $passFile = Join-Path $tmp "pass.txt"
-    [System.IO.File]::WriteAllText($passFile, "e2e-pass`n")
-    $initOut = Join-Path $tmp "init.out"
-    & cmd /c "`"$Shack`" init `"$vault`" --password-stdin < `"$passFile`" > `"$initOut`" 2>&1"
-    Check ($LASTEXITCODE -eq 0) "init succeeds"
+    # Pass the passphrase through a PowerShell pipe. Windows PowerShell 5.1
+    # prepends a UTF-8 BOM; shack strips it, so init and mount agree. mount's
+    # detached serve no longer inherits our stdout, so capturing mount's
+    # output through a pipe returns promptly instead of waiting on the child.
+    $r = Invoke-Shack @("init", $vault, "--password-stdin") "e2e-pass"
+    Check ($r.Code -eq 0) "init succeeds (piped passphrase, BOM tolerated)"
 
-    $outFile = Join-Path $tmp "mount.out"
-    & cmd /c "`"$Shack`" mount `"$vault`" --password-stdin < `"$passFile`" > `"$outFile`" 2>&1"
-    $mountCode = $LASTEXITCODE
-    $mountText = Get-Content -LiteralPath $outFile -Raw
-    Check ($mountCode -eq 0) "mount succeeds"
+    $r = Invoke-Shack @("mount", $vault, "--password-stdin") "e2e-pass"
+    Check ($r.Code -eq 0) "mount succeeds (piped passphrase)"
     $mounted = $true
-    Check ($mountText -match "drive ([A-Z]): ready") "mount reports a drive letter"
-    $drive = if ($mountText -match "drive ([A-Z]): ready") { $Matches[1] } else { "Z" }
+    Check ($r.Text -match "drive ([A-Z]): ready") "mount reports a drive letter"
+    $drive = if ($r.Text -match "drive ([A-Z]): ready") { $Matches[1] } else { "Z" }
 
     $r = Invoke-Shack @("import", $vault, $src) $null
     Check ($r.Code -eq 0) "import succeeds"

@@ -15,6 +15,21 @@
 
 namespace shack {
 
+namespace {
+
+// Some shells (Windows PowerShell 5.1) prepend a UTF-8 BOM to bytes piped
+// into a native command's stdin. Strip a leading BOM so the passphrase is
+// the same whether it arrives via pipe or file redirection.
+void StripUtf8Bom(std::string& s) {
+    if (s.size() >= 3 && static_cast<unsigned char>(s[0]) == 0xEF &&
+        static_cast<unsigned char>(s[1]) == 0xBB &&
+        static_cast<unsigned char>(s[2]) == 0xBF) {
+        s.erase(0, 3);
+    }
+}
+
+}  // namespace
+
 bool ReadHiddenLine(const char* promptText, std::string& out) {
     out.clear();
     const HANDLE con = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE,
@@ -42,6 +57,7 @@ bool ReadHiddenLine(const char* promptText, std::string& out) {
     while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
         line.pop_back();
     }
+    StripUtf8Bom(line);
     out = std::move(line);
     return ok;
 }
@@ -53,6 +69,7 @@ bool ReadStdinLine(std::string& out) {
     while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
         line.pop_back();
     }
+    StripUtf8Bom(line);
     out = std::move(line);
     return ok;
 }

@@ -47,12 +47,26 @@ file(GLOB SHACK_TEST_SOURCES CONFIGURE_DEPENDS
 if(SHACK_TEST_SOURCES)
     foreach(test_src ${SHACK_TEST_SOURCES})
         get_filename_component(test_name ${test_src} NAME_WE)
-        add_executable(${test_name} ${test_src}
+        if(test_name MATCHES "_test$")
+            set(test_target ${test_name})
+        else()
+            set(test_target ${test_name}_test)
+        endif()
+        add_executable(${test_target} ${test_src}
                        key.cpp prompt.cpp container.cpp serve.cpp drive.cpp)
-        target_include_directories(${test_name} PRIVATE include)
-        target_link_libraries(${test_name} PRIVATE unofficial-sodium::sodium)
-        shack_link_winfsp(${test_name})
-        add_test(NAME ${test_name} COMMAND ${test_name})
+        target_include_directories(${test_target} PRIVATE include)
+        target_link_libraries(${test_target} PRIVATE unofficial-sodium::sodium)
+        shack_link_winfsp(${test_target})
+        if(test_name STREQUAL "stdin_test")
+            # Feed a BOM-prefixed, CRLF-terminated passphrase on stdin.
+            add_test(NAME stdin_test
+                COMMAND ${CMAKE_COMMAND}
+                    -DEXE=$<TARGET_FILE:${test_target}>
+                    -DIN=${CMAKE_CURRENT_SOURCE_DIR}/tests/stdin_input.bin
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_stdin_test.cmake)
+        else()
+            add_test(NAME ${test_target} COMMAND ${test_target})
+        endif()
     endforeach()
 endif()
 

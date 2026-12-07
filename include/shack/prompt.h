@@ -7,10 +7,12 @@
 
 namespace shack {
 
-// Read one line from stdin without console echo. Trailing CR/LF stripped.
+// Read one line from stdin without console echo. Trailing CR/LF and a
+// leading UTF-8 BOM (some shells prepend one) are stripped.
 bool ReadHiddenLine(const char* promptText, std::string& out);
 
-// Read one line from stdin (pipe mode). Trailing CR/LF stripped.
+// Read one line from stdin (pipe mode). Trailing CR/LF and a leading UTF-8
+// BOM are stripped, so a piped passphrase matches a file-redirected one.
 bool ReadStdinLine(std::string& out);
 
 // Best-effort wipe of a passphrase string's buffer.

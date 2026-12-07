@@ -246,18 +246,58 @@ HANDLE SpawnServe(const fs::path& dir, wchar_t letter,
     std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
     cmdBuf.push_back(L'\0');
 
-    STARTUPINFOW si{};
-    si.cb = sizeof si;
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = rd;
-    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
-    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    // The detached serve must not hold any of the parent's pipe handles: when
+    // a script captures mount's output, bInheritHandles=TRUE would otherwise
+    // hand the child every inheritable handle (including the capture pipe's
+    // write end), keeping it open for the serve's lifetime so the capture
+    // never sees EOF. Use an explicit inherit list (key read end + NUL) via
+    // STARTUPINFOEX, and point the child's std output/error at NUL.
+    SECURITY_ATTRIBUTES nulSa{};
+    nulSa.nLength = sizeof nulSa;
+    nulSa.bInheritHandle = TRUE;
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &nulSa,
+                             OPEN_EXISTING, 0, nullptr);
+    if (nul == INVALID_HANDLE_VALUE) {
+        CloseHandle(rd);
+        CloseHandle(wr);
+        error = "cannot open NUL for serve output";
+        return INVALID_HANDLE_VALUE;
+    }
+    // The read end must be inheritable to travel via the handle list.
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+
+    SIZE_T attrSize = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+    std::vector<unsigned char> attrBuf(attrSize);
+    auto* attrList =
+        reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
+    HANDLE inherit[] = {rd, nul};
+    if (!InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize) ||
+        !UpdateProcThreadAttribute(attrList, 0,
+                                   PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit,
+                                   sizeof inherit, nullptr, nullptr)) {
+        CloseHandle(rd);
+        CloseHandle(wr);
+        CloseHandle(nul);
+        error = "cannot build serve handle inherit list";
+        return INVALID_HANDLE_VALUE;
+    }
+
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof si;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = rd;
+    si.StartupInfo.hStdOutput = nul;
+    si.StartupInfo.hStdError = nul;
+    si.lpAttributeList = attrList;
     PROCESS_INFORMATION pi{};
     const BOOL ok = CreateProcessW(
         nullptr, cmdBuf.data(), nullptr, nullptr, TRUE,
-        DETACHED_PROCESS | CREATE_NO_WINDOW, nullptr,
-        absDir.wstring().c_str(), &si, &pi);
+        DETACHED_PROCESS | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+        nullptr, absDir.wstring().c_str(), &si.StartupInfo, &pi);
+    DeleteProcThreadAttributeList(attrList);
     CloseHandle(rd);
+    CloseHandle(nul);
     if (!ok) {
         CloseHandle(wr);
         error = "cannot spawn serve process (error " +
@@ -373,7 +413,7 @@ int CmdMount(int argc, char** argv) {
             DWORD code = 1;
             GetExitCodeProcess(child, &code);
             std::cerr << "shack mount: serve exited early (code " << code
-                      << "); see messages above\n";
+                      << "); run 'shack serve' in a console to debug\n";
             CloseHandle(child);
             return 1;
         }
