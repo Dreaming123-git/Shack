@@ -248,7 +248,7 @@ int Run(const fs::path& vaultDir, const std::uint8_t masterKey[kKeyBytes],
         std::memcpy(key, masterKey, kKeyBytes);
     }
 
-    // Host the read-only drive before accepting clients, so a live pipe
+    // Host the read-write drive before accepting clients, so a live pipe
     // always implies a live drive.
     drive::Handle* driveHandle = nullptr;
     if (driveLetter != 0) {

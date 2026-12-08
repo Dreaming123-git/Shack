@@ -1,7 +1,8 @@
-// WinFsp read-only drive: exposes an unlocked vault as a normal Windows
+// WinFsp read-write drive: exposes an unlocked vault as a normal Windows
 // drive. Real directories pass through; container folders appear as files
 // with their original names; .shack and container internals are hidden.
-// Reads decrypt block-by-block through container::ReadBlock.
+// Reads decrypt block-by-block; writes go to a plaintext working copy and
+// are re-encrypted + atomically committed when the file is closed.
 #ifndef SHACK_DRIVE_H
 #define SHACK_DRIVE_H
 
@@ -23,7 +24,7 @@ bool IsAvailable();
 // none is free.
 wchar_t PickFreeLetter();
 
-// Create and mount a read-only file system for vaultDir at driveLetter
+// Create and mount a read-write file system for vaultDir at driveLetter
 // (e.g. L'X'). Blocks are decrypted with masterKey. The dispatcher runs
 // on WinFsp's own threads; this call returns once the drive is live.
 Handle* Start(const std::filesystem::path& vaultDir,

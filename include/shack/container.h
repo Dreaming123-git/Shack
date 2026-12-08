@@ -71,6 +71,19 @@ bool ReadBlock(const std::filesystem::path& containerDir,
                std::uint64_t blockIndex, std::vector<std::uint8_t>& out,
                std::string& error);
 
+// Decrypt the whole container to destFile (plaintext working copy for the
+// writable drive). Creates/truncates destFile. Authentication failure is an
+// error and destFile is removed.
+bool DecryptToFile(const std::filesystem::path& containerDir,
+                   const std::uint8_t masterKey[kKeyBytes],
+                   const std::filesystem::path& destFile, std::string& error);
+
+// Encrypt srcFile into a container at containerPath, replacing any existing
+// container atomically (stage then swap). Used by the writable drive commit.
+bool WriteFile(const std::filesystem::path& srcFile,
+               const std::filesystem::path& containerPath,
+               const std::uint8_t masterKey[kKeyBytes], std::string& error);
+
 }  // namespace shack::container
 
 #endif  // SHACK_CONTAINER_H

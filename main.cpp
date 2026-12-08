@@ -54,7 +54,7 @@ void PrintUsage() {
         "  shack init [<vault-dir>] [--password-stdin]\n"
         "                                      create an empty vault here\n"
         "  shack mount [<vault-dir>] [--password-stdin] [--drive X]\n"
-        "              [--foreground]          unlock; serve a read-only\n"
+        "              [--foreground]          unlock; serve a read-write\n"
         "                                      drive in the background\n"
         "  shack unmount [<vault-dir>]         lock the vault\n"
         "  shack import [<vault-dir>] <src>... encrypt into an unlocked vault\n"
@@ -491,7 +491,7 @@ int CmdMount(int argc, char** argv) {
     CloseHandle(child);
     std::cout << "vault unlocked: " << shownStr << "\n"
               << "drive " << static_cast<char>(liveLetter ? liveLetter : letter)
-              << ": ready (read-only); 'shack unmount' to lock\n";
+              << ": ready (read-write); 'shack unmount' to lock\n";
     return 0;
 }
 

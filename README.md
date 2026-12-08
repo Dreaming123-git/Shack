@@ -7,8 +7,9 @@ everything is ciphertext again.
 
 - CLI-first, git-style: one `shack` executable does everything from
   PowerShell/CMD. A thin GUI is planned on top of the same commands.
-- Read-only virtual drive (WinFsp): read, import, export; edit in place is
-  out of scope by design.
+- Read-write virtual drive (WinFsp): copy files in, edit, rename and delete
+  directly on the drive; each write is re-encrypted and committed atomically
+  when the file is closed.
 - File and directory names, structure, sizes and timestamps stay plaintext;
   file contents are encrypted (XChaCha20-Poly1305, 1 MiB chunks, per-file
   keys under an Argon2id-wrapped master key).
@@ -18,7 +19,8 @@ everything is ciphertext again.
 ## Status
 
 Pre-alpha. Working today: `init`, `import`, `list`, `status`, and the full
-`mount`/`unmount` lifecycle with a read-only WinFsp drive.
+`mount`/`unmount` lifecycle with a read-write WinFsp drive: files can be
+copied in, edited, renamed and deleted directly on the mounted drive.
 
 ## Using
 
@@ -35,9 +37,13 @@ shack unmount           # lock; the drive disappears
 
 `mount` asks for the passphrase once, offers to adopt (encrypt) any stray
 plaintext files, then returns immediately: the vault is served by a
-detached background process and exposed as a read-only drive letter
+detached background process and exposed as a read-write drive letter
 (first free from Z: down, or `--drive X`). `--foreground` keeps the old
 blocking behavior for scripts and debugging.
+
+You can copy files straight onto the drive and edit them in place; changes
+are encrypted and stored back into the vault automatically when each file
+is closed.
 
 ## Building
 
@@ -80,6 +86,17 @@ recreates everything. Project structure changes go through
 
 Mounting drives needs the WinFsp runtime on the machine where shack runs;
 shack will point you at it when it is missing.
+
+## Testing
+
+```text
+ctest --test-dir out/build/VS2022_x64 -C Debug --output-on-failure
+powershell -File tests/e2e_write_drive.ps1
+```
+
+The end-to-end script creates a throwaway vault, exercises copy/create/append/
+overwrite/rename/delete/folder operations through the writable drive, checks
+the locked listing, remounts, and verifies decrypted content hashes.
 
 ## License
 

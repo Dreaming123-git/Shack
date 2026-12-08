@@ -142,6 +142,48 @@ int main() {
     check(!shack::container::ImportFile(big, vault, master, err),
           "name collision refused");
 
+    // WriteFile: create, then replace an existing container through staging.
+    const fs::path writeSrc = root / "write-src.txt";
+    const fs::path writeTarget = vault / "written.txt";
+    {
+        std::ofstream f(writeSrc, std::ios::binary | std::ios::trunc);
+        f << "version one";
+    }
+    err.clear();
+    check(shack::container::WriteFile(writeSrc, writeTarget, master, err),
+          "WriteFile creates a container");
+    {
+        std::ofstream f(writeSrc, std::ios::binary | std::ios::trunc);
+        f << "version two is longer";
+    }
+    err.clear();
+    check(shack::container::WriteFile(writeSrc, writeTarget, master, err),
+          "WriteFile replaces an existing container");
+    shack::container::Info wInfo;
+    std::uint8_t wKey[shack::kKeyBytes];
+    check(shack::container::ReadMeta(writeTarget, master, wInfo, wKey, err),
+          "replacement container meta readable");
+    std::vector<std::uint8_t> wOut;
+    const std::string wantWritten = "version two is longer";
+    check(wInfo.plainSize == wantWritten.size() &&
+              shack::container::ReadBlock(writeTarget, wKey, 0, wOut, err) &&
+              wOut.size() == wantWritten.size() &&
+              std::memcmp(wOut.data(), wantWritten.data(), wOut.size()) == 0,
+          "replacement container decrypts to new content");
+    check(!fs::exists(vault / "written.txt.shack-tmp") &&
+              !fs::exists(vault / "written.txt.shack-bak.shack-tmp"),
+          "WriteFile cleans staging and backup");
+
+    // A failed replacement must leave the previous container intact.
+    err.clear();
+    check(!shack::container::WriteFile(root / "missing.bin", bigContainer,
+                                       master, err),
+          "WriteFile rejects a missing source");
+    std::uint64_t preserved = 0;
+    check(shack::container::PeekPlainSize(bigContainer, preserved) &&
+              preserved == bigSize,
+          "failed replacement preserves the old container");
+
     fs::remove_all(root, ec);
     std::printf(failures ? "%d FAILURE(S)\n" : "all checks passed\n", failures);
     return failures ? 1 : 0;

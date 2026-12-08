@@ -1,5 +1,5 @@
 // Key-hosting daemon ("shack serve"). While a vault is unlocked, serve
-// holds the master key in memory, hosts the WinFsp read-only drive, and
+// holds the master key in memory, hosts the WinFsp read-write drive, and
 // answers local clients over a named pipe, so import/list never re-prompt
 // for the passphrase.
 //
@@ -33,7 +33,7 @@ enum class KeySource {
 
 // Run the daemon, holding masterKey for vaultDir. Blocks until a stop
 // request. Writes .shack/serve.pid on start. When driveLetter is nonzero
-// (e.g. L'X'), also hosts a read-only WinFsp drive; startup fails if the
+// (e.g. L'X'), also hosts a read-write WinFsp drive; startup fails if the
 // letter is taken or WinFsp is missing. keyIn=Stdin ignores masterKey and
 // reads the key from stdin instead (never via argv). startupError, when
 // given, receives a human-readable reason on failure.

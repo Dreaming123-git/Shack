@@ -2,8 +2,18 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <mutex>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 #include <sodium.h>
 
@@ -11,6 +21,86 @@ namespace shack::container {
 namespace {
 
 namespace fs = std::filesystem;
+
+// Drive commits and CLI imports share the deterministic staging names for a
+// target. Serialize them within this process so two writers cannot swap the
+// same staging directory concurrently.
+std::mutex g_commitMutex;
+
+// --- Native Win32 helpers -------------------------------------------------
+// std::filesystem attribute queries lack FILE_FLAG_BACKUP_SEMANTICS and
+// misreport directories on a mounted WinFsp volume; when called from a
+// dispatcher thread they can also re-enter the user-mode dispatcher and
+// deadlock. All backing-store manipulation here uses native handles.
+
+HANDLE COpen(const fs::path& p, DWORD access, DWORD share, DWORD disp) {
+    return CreateFileW(p.c_str(), access, share, nullptr, disp,
+                       FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+}
+
+int CKind(const fs::path& p) {
+    HANDLE h = COpen(p, 0, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                         FILE_SHARE_DELETE, OPEN_EXISTING);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    BY_HANDLE_FILE_INFORMATION bi{};
+    const BOOL ok = GetFileInformationByHandle(h, &bi);
+    CloseHandle(h);
+    if (!ok) return 0;
+    return (bi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 2 : 1;
+}
+
+std::uint64_t CSize(const fs::path& p) {
+    HANDLE h = COpen(p, 0, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                         FILE_SHARE_DELETE, OPEN_EXISTING);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    LARGE_INTEGER li{};
+    const BOOL ok = GetFileSizeEx(h, &li);
+    CloseHandle(h);
+    return ok ? static_cast<std::uint64_t>(li.QuadPart) : 0;
+}
+
+FILETIME CTime(const fs::path& p) {
+    FILETIME ft{};
+    HANDLE h = COpen(p, 0, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                         FILE_SHARE_DELETE, OPEN_EXISTING);
+    if (h == INVALID_HANDLE_VALUE) return ft;
+    BY_HANDLE_FILE_INFORMATION bi{};
+    if (GetFileInformationByHandle(h, &bi)) ft = bi.ftLastWriteTime;
+    CloseHandle(h);
+    return ft;
+}
+
+bool CSetTime(const fs::path& p, FILETIME ft) {
+    HANDLE h = COpen(p, FILE_WRITE_ATTRIBUTES, 0, OPEN_EXISTING);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    const BOOL ok = SetFileTime(h, nullptr, nullptr, &ft);
+    CloseHandle(h);
+    return ok != 0;
+}
+
+bool CRemoveTree(const fs::path& p) {
+    const int kind = CKind(p);
+    if (kind == 0) return true;
+    if (kind == 1) return DeleteFileW(p.c_str()) != 0;
+    WIN32_FIND_DATAW fd{};
+    HANDLE f = FindFirstFileW((p / L"*").c_str(), &fd);
+    if (f != INVALID_HANDLE_VALUE) {
+        do {
+            const std::wstring nm = fd.cFileName;
+            if (nm == L"." || nm == L"..") continue;
+            CRemoveTree(p / nm);
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
+    return RemoveDirectoryW(p.c_str()) != 0;
+}
+
+bool CCreateDirs(const fs::path& p) {
+    if (p.empty()) return true;
+    if (CKind(p) == 2) return true;
+    CCreateDirs(p.parent_path());
+    return CreateDirectoryW(p.c_str(), nullptr) != 0 || CKind(p) == 2;
+}
 
 void PutU64(std::uint8_t* p, std::uint64_t v) {
     for (int i = 0; i < 8; ++i) {
@@ -37,7 +127,7 @@ void BlockNonce(std::uint64_t index, std::uint8_t out[kNonceBytes]) {
 
 bool IsContainer(const fs::path& dir) {
     std::error_code ec;
-    if (!fs::is_directory(dir, ec)) {
+    if (CKind(dir) != 2) {
         return false;
     }
     std::ifstream meta(dir / "meta", std::ios::binary);
@@ -164,9 +254,9 @@ bool StageContainer(const fs::path& srcFile, const fs::path& tmpDir,
                     const std::uint8_t masterKey[kKeyBytes],
                     std::string& error) {
     std::error_code ec;
-    const std::uint64_t plainSize = fs::file_size(srcFile, ec);
-    if (ec) {
-        error = "cannot stat source: " + ec.message();
+    const std::uint64_t plainSize = CSize(srcFile);
+    if (CKind(srcFile) != 1) {
+        error = "cannot stat source: " + srcFile.string();
         return false;
     }
     const std::uint64_t blockCount =
@@ -204,7 +294,7 @@ bool StageContainer(const fs::path& srcFile, const fs::path& tmpDir,
         meta.close();
         if (!meta) {
             sodium_memzero(fileKey, sizeof fileKey);
-            fs::remove_all(tmpDir, ec);
+            CRemoveTree(tmpDir);
             error = "cannot write meta";
             return false;
         }
@@ -217,7 +307,7 @@ bool StageContainer(const fs::path& srcFile, const fs::path& tmpDir,
                                                 std::ios::trunc);
         if (!src || !data) {
             sodium_memzero(fileKey, sizeof fileKey);
-            fs::remove_all(tmpDir, ec);
+            CRemoveTree(tmpDir);
             error = "cannot open source or data file";
             return false;
         }
@@ -234,7 +324,7 @@ bool StageContainer(const fs::path& srcFile, const fs::path& tmpDir,
                 static_cast<std::size_t>(src.gcount());
             if (got != want) {
                 sodium_memzero(fileKey, sizeof fileKey);
-                fs::remove_all(tmpDir, ec);
+                CRemoveTree(tmpDir);
                 error = "short read on source (file changed during import?)";
                 return false;
             }
@@ -245,7 +335,7 @@ bool StageContainer(const fs::path& srcFile, const fs::path& tmpDir,
                     nullptr, nonce, fileKey) != 0 ||
                 clen != want + kTagBytes) {
                 sodium_memzero(fileKey, sizeof fileKey);
-                fs::remove_all(tmpDir, ec);
+                CRemoveTree(tmpDir);
                 error = "encryption failed";
                 return false;
             }
@@ -256,7 +346,7 @@ bool StageContainer(const fs::path& srcFile, const fs::path& tmpDir,
         data.close();
         if (!data) {
             sodium_memzero(fileKey, sizeof fileKey);
-            fs::remove_all(tmpDir, ec);
+            CRemoveTree(tmpDir);
             error = "cannot write data";
             return false;
         }
@@ -265,86 +355,157 @@ bool StageContainer(const fs::path& srcFile, const fs::path& tmpDir,
     return true;
 }
 
+// Stage a complete container from srcFile and put it at containerPath,
+// replacing an existing container through a hidden backup. If the final
+// rename fails, the previous container is restored.
+bool CommitContainer(const fs::path& srcFile, const fs::path& containerPath,
+                     const std::uint8_t masterKey[kKeyBytes],
+                     std::string& error) {
+    std::lock_guard<std::mutex> commitLock(g_commitMutex);
+    std::error_code ec;
+    // A root-relative container path ("\name") has an empty parent; anchor
+    // it to the current directory (the vault root for drive commits) so all
+    // downstream fs ops use absolute paths.
+    fs::path absContainer = containerPath;
+    if (!absContainer.has_parent_path()) {
+        absContainer = fs::current_path(ec) / absContainer.filename();
+    }
+    const fs::path parent = absContainer.parent_path();
+    fs::create_directories(parent, ec);
+    if (ec) {
+        error = "cannot create destination: " + ec.message();
+        return false;
+    }
+    const std::wstring name = absContainer.filename().wstring();
+    const fs::path tmpDir = parent / fs::path(name + L".shack-tmp");
+    const fs::path backup =
+        parent / fs::path(name + L".shack-bak.shack-tmp");
+
+    std::error_code ec2;
+    // Recover a backup left by an interrupted replacement.
+    if (fs::exists(backup, ec2) && !ec2) {
+        if (!fs::exists(absContainer, ec2)) {
+            fs::rename(backup, absContainer, ec2);
+            if (ec2) {
+                error = "cannot restore interrupted container commit: " +
+                        ec2.message();
+                return false;
+            }
+        } else {
+            fs::remove_all(backup, ec2);
+        }
+    }
+    fs::remove_all(tmpDir, ec);
+    if (ec) {
+        error = "cannot clean staging container: " + ec.message();
+        return false;
+    }
+    fs::create_directories(tmpDir, ec);
+    if (ec) {
+        error = "cannot stage container: " + ec.message();
+        return false;
+    }
+    if (!StageContainer(srcFile, tmpDir, masterKey, error)) {
+        std::error_code cleanup;
+        fs::remove_all(tmpDir, cleanup);
+        return false;
+    }
+    const auto srcTime = fs::last_write_time(srcFile, ec);
+    const bool timeKnown = !ec;
+    const bool existed = fs::exists(absContainer, ec2);
+    if (ec2) {
+        std::error_code cleanup;
+        fs::remove_all(tmpDir, cleanup);
+        error = "cannot inspect destination: " + ec2.message();
+        return false;
+    }
+
+    if (existed) {
+        fs::rename(absContainer, backup, ec);
+        if (ec) {
+            std::error_code cleanup;
+            fs::remove_all(tmpDir, cleanup);
+            error = "cannot back up existing container: " + ec.message();
+            return false;
+        }
+    }
+
+    fs::rename(tmpDir, absContainer, ec);
+    if (ec) {
+        std::error_code restore;
+        if (existed) fs::rename(backup, absContainer, restore);
+        std::error_code cleanup;
+        fs::remove_all(tmpDir, cleanup);
+        error = "cannot commit container: " + ec.message();
+        if (existed) {
+            error += restore ? " (old container kept at " + backup.string() +
+                                    ")"
+                             : " (old container restored)";
+        }
+        return false;
+    }
+
+    if (existed) {
+        std::error_code cleanup;
+        fs::remove_all(backup, cleanup);
+    }
+    if (timeKnown) {
+        std::error_code timeEc;
+        fs::last_write_time(absContainer, srcTime, timeEc);
+    }
+    return true;
+}
+
 }  // namespace
 
 bool ImportFile(const fs::path& srcFile, const fs::path& destDir,
                 const std::uint8_t masterKey[kKeyBytes], std::string& error) {
     std::error_code ec;
-    if (!fs::is_regular_file(srcFile, ec)) {
+    if (CKind(srcFile) != 1) {
         error = "not a regular file: " + srcFile.string();
         return false;
     }
     const fs::path container = destDir / srcFile.filename();
-    if (fs::exists(container, ec)) {
+    if (CKind(container) != 0) {
         error = "already exists (use --force in the future): " +
                 container.string();
         return false;
     }
-    fs::create_directories(destDir, ec);
-    if (ec) {
-        error = "cannot create destination: " + ec.message();
-        return false;
-    }
-    const fs::path tmpDir = destDir / (srcFile.filename().string() +
-                                       ".shack-tmp");
-    fs::remove_all(tmpDir, ec);
-    fs::create_directories(tmpDir, ec);
-    if (ec) {
-        error = "cannot stage container: " + ec.message();
-        return false;
-    }
-    if (!StageContainer(srcFile, tmpDir, masterKey, error)) {
-        std::error_code ec2;
-        fs::remove_all(tmpDir, ec2);
-        return false;
-    }
-    // Preserve the source mtime on the container folder (plaintext metadata).
-    const auto srcTime = fs::last_write_time(srcFile, ec);
-    fs::rename(tmpDir, container, ec);
-    if (ec) {
-        std::error_code ec2;
-        fs::remove_all(tmpDir, ec2);
-        error = "cannot commit container: " + ec.message();
-        return false;
-    }
-    if (!ec) {
-        fs::last_write_time(container, srcTime, ec);
-    }
-    return true;
+    return CommitContainer(srcFile, container, masterKey, error);
 }
 
 bool AdoptFile(const fs::path& srcFile,
                const std::uint8_t masterKey[kKeyBytes], std::string& error) {
     std::error_code ec;
-    if (!fs::is_regular_file(srcFile, ec)) {
+    if (CKind(srcFile) != 1) {
         error = "not a regular file: " + srcFile.string();
         return false;
     }
-    // The container takes the plaintext's exact name and place.
-    const fs::path container = srcFile;
+    // Stage beside the plaintext, then remove the plaintext and rename the
+    // container into its exact place (the container takes the file's name).
+    const fs::path parent = srcFile.parent_path();
     const fs::path tmpDir =
-        srcFile.parent_path() / (srcFile.filename().string() + ".shack-tmp");
-    fs::remove_all(tmpDir, ec);
-    fs::create_directories(tmpDir, ec);
+        parent / (srcFile.filename().string() + ".shack-tmp");
+    CRemoveTree(tmpDir);
+    CCreateDirs(tmpDir);
     if (ec) {
         error = "cannot stage container: " + ec.message();
         return false;
     }
     if (!StageContainer(srcFile, tmpDir, masterKey, error)) {
         std::error_code ec2;
-        fs::remove_all(tmpDir, ec2);
+        CRemoveTree(tmpDir);
         return false;
     }
-    const auto srcTime = fs::last_write_time(srcFile, ec);
+    const FILETIME srcTime = CTime(srcFile);
     // Container is complete: only now remove the plaintext, then commit.
-    const bool removed = fs::remove(srcFile, ec);
-    if (!removed || ec) {
+    if (!DeleteFileW(srcFile.c_str())) {
         std::error_code ec2;
-        fs::remove_all(tmpDir, ec2);
+        CRemoveTree(tmpDir);
         error = "cannot remove plaintext after encrypting: " + ec.message();
         return false;
     }
-    fs::rename(tmpDir, container, ec);
+    MoveFileW(tmpDir.c_str(), srcFile.c_str());
     if (ec) {
         // Plaintext already gone; keep the staged container recoverable.
         error = "plaintext removed but commit failed; encrypted data kept "
@@ -352,7 +513,7 @@ bool AdoptFile(const fs::path& srcFile,
         return false;
     }
     std::error_code ec2;
-    fs::last_write_time(container, srcTime, ec2);
+    CSetTime(srcFile, srcTime);
     return true;
 }
 
@@ -440,6 +601,50 @@ bool ReadBlock(const fs::path& containerDir,
         return false;
     }
     return true;
+}
+
+bool DecryptToFile(const fs::path& containerDir,
+                   const std::uint8_t masterKey[kKeyBytes],
+                   const fs::path& destFile, std::string& error) {
+    Info info;
+    std::uint8_t fileKey[kKeyBytes];
+    if (!ReadMeta(containerDir, masterKey, info, fileKey, error)) {
+        return false;
+    }
+    std::error_code ec;
+    CCreateDirs(destFile.parent_path());
+    std::ofstream out(destFile, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        sodium_memzero(fileKey, sizeof fileKey);
+        error = "cannot create working copy: " + destFile.string();
+        return false;
+    }
+    std::vector<std::uint8_t> block;
+    for (std::uint64_t i = 0; i < info.blockCount; ++i) {
+        if (!ReadBlock(containerDir, fileKey, i, block, error)) {
+            sodium_memzero(fileKey, sizeof fileKey);
+            out.close();
+            DeleteFileW(destFile.c_str());
+            return false;
+        }
+        if (!block.empty()) {
+            out.write(reinterpret_cast<const char*>(block.data()),
+                      static_cast<std::streamsize>(block.size()));
+        }
+    }
+    out.close();
+    sodium_memzero(fileKey, sizeof fileKey);
+    if (!out) {
+        DeleteFileW(destFile.c_str());
+        error = "cannot write working copy";
+        return false;
+    }
+    return true;
+}
+
+bool WriteFile(const fs::path& srcFile, const fs::path& containerPath,
+               const std::uint8_t masterKey[kKeyBytes], std::string& error) {
+    return CommitContainer(srcFile, containerPath, masterKey, error);
 }
 
 }  // namespace shack::container
